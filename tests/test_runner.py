@@ -101,23 +101,30 @@ def test_sigterm_to_cli_also_stops_the_external_program(tmp_path):
     import subprocess
 
     pidfile = tmp_path / "child.pid"
-    parent = (
+    child = tmp_path / "child.py"
+    child.write_text(
+        "import os, sys, time\n"
+        "open(sys.argv[1], 'w').write(str(os.getpid()))\n"
+        "time.sleep(60)\n"
+    )
+    parent = tmp_path / "parent.py"
+    parent.write_text(
         "import signal, sys\n"
         "from content_pipeline import runner\n"
-        "def term(s, f): raise KeyboardInterrupt\n"
+        "def term(s, f):\n"
+        "    raise KeyboardInterrupt\n"
         "signal.signal(signal.SIGTERM, term)\n"
-        f"child = 'import os, time; open({str(pidfile)!r}, \"w\").write(str(os.getpid())); "
-        "time.sleep(60)'\n"
         "try:\n"
-        "    runner.run([sys.executable, '-c', child], timeout=120)\n"
+        "    runner.run([sys.executable, sys.argv[1], sys.argv[2]], timeout=120)\n"
         "except KeyboardInterrupt:\n"
         "    sys.exit(130)\n"
     )
-    p = subprocess.Popen([PY, "-c", parent])
-    deadline = time.monotonic() + 10
-    while not pidfile.exists() and time.monotonic() < deadline:
+    p = subprocess.Popen([PY, str(parent), str(child), str(pidfile)])
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        if pidfile.exists() and pidfile.read_text().strip():
+            break
         time.sleep(0.05)
-    time.sleep(0.2)
     child_pid = int(pidfile.read_text())
     p.send_signal(signal.SIGTERM)
     assert p.wait(timeout=10) == 130
