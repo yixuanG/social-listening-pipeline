@@ -427,6 +427,13 @@ def test_version_2_database_gains_the_new_columns_and_keeps_old_rows(tmp_path):
     row = db.get_relevance(c, "bilibili", "BV1", "考研数学")
     assert row["status"] == "done" and row["verdict"] == "" and row["reason"] == "旧理由"
     assert c.execute("PRAGMA user_version").fetchone()[0] == 3
+    # 旧库里「是否相关」不许为空；升级后必须能记下「没判出来」
+    db.mark_relevance_failed(c, "bilibili", "BV2", "考研数学", "接口忙")
+    assert db.get_relevance(c, "bilibili", "BV2", "考研数学")["is_relevant"] is None
+    db.save_relevance(c, "bilibili", "BV2", "考研数学", "partial", "沾边", "m", "llm", "h")
+    assert db.get_relevance(c, "bilibili", "BV2", "考研数学")["status"] == "done"
+    names = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    assert "relevance_new" not in names
 
 
 def test_export_by_topic_filters_and_labels(conn, cfg, api, tmp_path):

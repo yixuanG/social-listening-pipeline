@@ -144,12 +144,38 @@ def init(conn: sqlite3.Connection) -> None:
     # 到目前为止的结构变化都只是加表或加列：建表语句是「不存在才建」，缺的列逐个补上，
     # 所以旧库在这里自动升级，不需要使用者做任何事
     conn.executescript(SCHEMA)
-    have = {row[1] for row in conn.execute("PRAGMA table_info(relevance)")}
+    info = {row[1]: row for row in conn.execute("PRAGMA table_info(relevance)")}
     for column, definition in RELEVANCE_ADDED_COLUMNS.items():
-        if column not in have:
+        if column not in info:
             conn.execute(f"ALTER TABLE relevance ADD COLUMN {column} {definition}")
+    if info["is_relevant"][3]:  # 旧库里这一列不许为空，而「没判出来」需要留空
+        _rebuild_relevance(conn)
     conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
     conn.commit()
+
+
+def _rebuild_relevance(conn: sqlite3.Connection) -> None:
+    """SQLite不能直接去掉一列的「不许为空」，只能建一张新表把数据搬过去。"""
+    create = SCHEMA[SCHEMA.index("CREATE TABLE IF NOT EXISTS relevance"):]
+    create = create[: create.index(");") + 2].replace(
+        "CREATE TABLE IF NOT EXISTS relevance", "CREATE TABLE relevance_new"
+    )
+    columns = ["platform", "video_id", "topic", "is_relevant", "reason", "model",
+               *RELEVANCE_ADDED_COLUMNS]
+    names = ", ".join(columns)
+    conn.commit()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(create)
+        for column, definition in RELEVANCE_ADDED_COLUMNS.items():
+            conn.execute(f"ALTER TABLE relevance_new ADD COLUMN {column} {definition}")
+        conn.execute(f"INSERT INTO relevance_new ({names}) SELECT {names} FROM relevance")
+        conn.execute("DROP TABLE relevance")
+        conn.execute("ALTER TABLE relevance_new RENAME TO relevance")
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
 
 
 def start_run(conn: sqlite3.Connection, platform: str, creator: str = "", topic: str = "") -> int:
