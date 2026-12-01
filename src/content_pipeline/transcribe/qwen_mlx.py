@@ -28,7 +28,13 @@ class QwenMlx:
                     "本机转写需要mlx-qwen3-asr（只支持Apple芯片的Mac）。"
                     "请运行：uv sync --extra asr-mlx"
                 ) from e
-            self._model, _ = load_model(self.model_id)
+            try:
+                self._model, _ = load_model(self.model_id)
+            except Exception as e:  # noqa: BLE001 加载失败的原因很多，统一说人话
+                raise BackendUnavailable(
+                    f"转写模型加载不了：{self.model_id}。"
+                    f"请检查配置里[transcribe]的model，以及网络能否下载模型。原因：{e}"
+                ) from e
         return self._model
 
     def prepare(self) -> None:

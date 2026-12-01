@@ -382,7 +382,7 @@ def pending(conn: sqlite3.Connection, stage: str, platform: str | None = None) -
 def pending_transcripts(conn: sqlite3.Connection, limit: int | None = None) -> list[sqlite3.Row]:
     """已经有音频、还没有逐字稿的视频。音频还没下的不算。
 
-    没试过的排在前面，上次失败的排在后面：这样带数量上限运行时，
+    没试过的排在前面；失败过的排在后面，其中最久没试的先试。这样带数量上限运行时，
     一条总是失败的音频不会一直占着位置让后面的轮不到。
     只取转写要用的几列，不把每条视频的原始数据都读进内存。
     """
@@ -393,7 +393,7 @@ def pending_transcripts(conn: sqlite3.Connection, limit: int | None = None) -> l
              LEFT JOIN progress p ON p.platform=v.platform AND p.video_id=v.video_id
                   AND p.stage='transcript'
              WHERE v.audio_path != '' AND (p.status IS NULL OR p.status='failed')
-             ORDER BY (p.status IS NOT NULL), v.platform, v.video_id"""
+             ORDER BY (p.status IS NOT NULL), COALESCE(p.updated_at, 0), v.platform, v.video_id"""
     if limit:
         return conn.execute(sql + " LIMIT ?", (limit,)).fetchall()
     return conn.execute(sql).fetchall()

@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import re
 import sqlite3
 import time
 from collections.abc import Callable
@@ -32,6 +33,30 @@ class BackendUnavailable(Exception):
 
 class Truncated(Exception):
     """模型没有把这段音频转完就停了。残缺的稿子不能当成完成。"""
+
+
+class Suspicious(Exception):
+    """转出来的稿子看起来不是逐字稿（比如中文视频却几乎没有汉字）。不当成完成。"""
+
+
+_CJK = re.compile(r"[\u4e00-\u9fff]")
+_LATIN = re.compile(r"[A-Za-z]")
+
+
+def check_language(text: str, language: str) -> None:
+    """配置说视频主要讲中文，转出来却几乎全是英文：多半是被翻译了，或者语言配错了。
+
+    只能发现这一种明显的情况。语言配成英文时，模型把中文翻成英文是看不出来的，
+    所以language一定要按视频实际讲的语言填。
+    """
+    if language.strip().lower() not in ("chinese", "zh", "中文"):
+        return
+    cjk, latin = len(_CJK.findall(text)), len(_LATIN.findall(text))
+    if cjk + latin >= 40 and cjk < 0.05 * (cjk + latin):
+        raise Suspicious(
+            "配置的语言是中文，转出来却几乎没有汉字，可能被翻译成了英文。"
+            "如果这条视频本来就是讲英文的，请把language改成English后再转。"
+        )
 
 
 def make(cfg: TranscribeConfig) -> Transcriber:
@@ -70,40 +95,67 @@ def run(
     一条失败不影响后面的。
     """
     s = Summary()
+    rows = db.pending_transcripts(conn, limit)
+    log(f"待转写{len(rows)}条")
+    if not rows:
+        return s
     prepare = getattr(transcriber, "prepare", None)
     if prepare:
         prepare()  # 先确认能用（依赖装了、模型加载得了），不行就在动任何一条之前停下
-    rows = db.pending_transcripts(conn, limit)
-    log(f"待转写{len(rows)}条")
+
+    def fail(platform: str, video_id: str, error: str) -> bool:
+        """给这条视频记失败。返回False表示它其实已经有逐字稿了，不该算失败。
+
+        转写期间别的程序（比如同时在跑的采集）可能已经写入了平台字幕：
+        那份稿子是完整的，不能因为我们这边没转成就把它标成失败、下次又去转。
+        """
+        conn.rollback()
+        if db.transcript_source(conn, platform, video_id) is not None:
+            db.mark(conn, platform, video_id, "transcript")
+            return False
+        db.mark(conn, platform, video_id, "transcript", status="failed", error=error[:500])
+        return True
+
     for i, row in enumerate(rows, 1):
         platform, video_id = row["platform"], row["video_id"]
         path = Path(row["audio_path"])
         log(f"[{i}/{len(rows)}] {platform} {video_id}")
         if not path.is_file():
-            s.missing_audio += 1
-            db.mark(conn, platform, video_id, "transcript", status="failed",
-                    error=f"音频文件不存在：{path}")
-            log("  音频文件不存在，跳过")
+            if fail(platform, video_id, f"音频文件不存在：{path}"):
+                s.missing_audio += 1
+                log("  音频文件不存在，跳过")
+            else:
+                s.kept_existing += 1
             continue
         start = time.monotonic()
         try:
             text = transcriber.transcribe(path).strip()
             if not text:
                 raise ValueError("转写结果是空的")
+            check_language(text, getattr(transcriber, "language", "") or "")
         except (KeyboardInterrupt, BackendUnavailable):
             raise  # 不是这条音频的问题，不给它记失败
         except Exception as e:  # noqa: BLE001 一条坏音频不该打断整批
-            conn.rollback()
-            s.failed += 1
-            s.errors.append(f"{platform} {video_id}: {e}")
-            db.mark(conn, platform, video_id, "transcript", status="failed", error=str(e)[:500])
-            log(f"  失败：{e}")
+            if fail(platform, video_id, str(e)):
+                s.failed += 1
+                s.errors.append(f"{platform} {video_id}: {e}")
+                log(f"  失败：{e}")
+            else:
+                s.kept_existing += 1
             continue
         used = time.monotonic() - start
-        wrote = db.save_transcript(
-            conn, Transcript(platform, video_id, text, "local", transcriber.name),
-            only_if_absent=True,
-        )
+        try:
+            wrote = db.save_transcript(
+                conn, Transcript(platform, video_id, text, "local", transcriber.name),
+                only_if_absent=True,
+            )
+        except sqlite3.OperationalError as e:
+            # 库被别的程序占着太久：这一条留到下次，不影响后面的
+            conn.rollback()
+            s.failed += 1
+            s.errors.append(f"{platform} {video_id}: 存库失败：{e}")
+            log(f"  存库失败（库正被别的程序占用），下次再转：{e}")
+            continue
         if not wrote:
             s.kept_existing += 1
             log("  转写期间这条视频已经有了别的逐字稿（比如刚取到的平台字幕），保留那一份")

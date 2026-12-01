@@ -240,3 +240,103 @@ def test_missing_dependency_gives_install_hint(monkeypatch, tmp_path):
     worker = transcribe.make(TranscribeConfig())
     with pytest.raises(transcribe.BackendUnavailable, match="asr-mlx"):
         worker._load()
+
+
+# ---- 以下对应换用6.2 Sol后第一轮审查指出的问题 ----
+
+
+def test_local_failure_does_not_mark_an_existing_transcript_as_failed(conn, tmp_path):
+    """转写期间别人写入了平台字幕，随后本地转写失败：那份字幕的状态不能被改成失败。"""
+    add(conn, tmp_path, "BV1")
+    other = db.connect(Path(conn.execute("PRAGMA database_list").fetchone()[2]))
+
+    class FailAfterSubtitleArrives(Fake):
+        def transcribe(self, audio_path):
+            db.save_transcript(
+                other, Transcript("bilibili", "BV1", "平台字幕", "platform_subtitle")
+            )
+            raise transcribe.Truncated("没转完")
+
+    s = quiet(conn, FailAfterSubtitleArrives())
+    other.close()
+    assert (s.failed, s.kept_existing) == (0, 1)
+    assert db.is_done(conn, "bilibili", "BV1", "transcript")
+    assert db.pending_transcripts(conn) == []  # 不会再被拿去转
+
+
+def test_failed_items_take_turns_under_a_limit(conn, tmp_path):
+    for v in ("BV1", "BV2", "BV3"):
+        add(conn, tmp_path, v)
+    seen = []
+    for _ in range(4):
+        fake = Fake(fail={"BV1", "BV2", "BV3"})
+        quiet(conn, fake, limit=1)
+        seen += fake.seen
+        conn.execute(
+            "UPDATE progress SET updated_at = updated_at + 1 WHERE video_id=?", (seen[-1],)
+        )
+        conn.commit()
+    assert seen == ["BV1", "BV2", "BV3", "BV1"]  # 轮流重试，不是总盯着第一条
+
+
+def test_chinese_config_with_almost_no_chinese_output_is_refused(conn, tmp_path):
+    add(conn, tmp_path, "BV1")
+
+    class Translated(Fake):
+        language = "Chinese"
+
+        def transcribe(self, audio_path):
+            return "Hello, I am introducing a song today. It reached number one on the chart."
+
+    s = quiet(conn, Translated())
+    assert s.failed == 1 and db.counts(conn)["transcripts"] == 0
+    assert "language" in s.errors[0]
+
+
+def test_mixed_chinese_and_english_is_accepted():
+    mixed = "今天介绍The Chainsmokers的Closer，这是一首EDM电子舞风的歌曲。"
+    transcribe.check_language(mixed, "Chinese")
+    transcribe.check_language("Hello world, this is a fully English talk about music.", "English")
+    transcribe.check_language("OK", "Chinese")  # 太短，不判断
+
+
+def test_empty_queue_does_not_load_the_model(conn):
+    class MustNotPrepare(Fake):
+        def prepare(self):
+            raise AssertionError("没有待转写的音频时不该加载模型")
+
+    assert quiet(conn, MustNotPrepare()).done == 0
+
+
+def test_bad_model_gives_a_readable_error(monkeypatch):
+    import sys
+    import types
+
+    from content_pipeline.transcribe.qwen_mlx import QwenMlx
+
+    def boom(model_id):
+        raise OSError("找不到模型文件")
+
+    monkeypatch.setitem(sys.modules, "mlx_qwen3_asr", types.SimpleNamespace(load_model=boom))
+    with pytest.raises(transcribe.BackendUnavailable, match="model"):
+        QwenMlx("不存在的模型", "Chinese").prepare()
+
+
+def test_database_busy_on_save_skips_that_item_only(conn, tmp_path, monkeypatch):
+    import sqlite3
+
+    for v in ("BV1", "BV2"):
+        add(conn, tmp_path, v)
+    real = db.save_transcript
+    calls = []
+
+    def busy_once(conn_, t, **kw):
+        calls.append(t.video_id)
+        if t.video_id == "BV1":
+            raise sqlite3.OperationalError("database is locked")
+        return real(conn_, t, **kw)
+
+    monkeypatch.setattr(db, "save_transcript", busy_once)
+    s = quiet(conn, Fake())
+    assert (s.done, s.failed) == (1, 1)
+    assert [r["video_id"] for r in db.pending_transcripts(conn)] == ["BV1"]
