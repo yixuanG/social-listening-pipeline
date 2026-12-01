@@ -40,6 +40,13 @@ def cmd_export(cfg: config_mod.Config, args: argparse.Namespace) -> int:
     return 0
 
 
+def _positive_int(text: str) -> int:
+    n = int(text)
+    if n <= 0:
+        raise argparse.ArgumentTypeError("必须是大于0的整数")
+    return n
+
+
 def on_stop_signal(signum, frame) -> None:
     """Ctrl-C或kill：终止正在跑的外部程序，并让采集在下一个安全的位置退出。
 
@@ -116,7 +123,8 @@ def cmd_transcribe(cfg: config_mod.Config, args: argparse.Namespace) -> int:
         print(e, file=sys.stderr)
         return 2
     speed = f"，约{s.audio_seconds / s.work_seconds:.1f}倍实时" if s.work_seconds else ""
-    print(f"\n转写完成{s.done}条，失败{s.failed}条，音频文件缺失{s.missing_audio}条{speed}")
+    kept = f"，已有别的逐字稿而保留{s.kept_existing}条" if s.kept_existing else ""
+    print(f"\n转写完成{s.done}条，失败{s.failed}条，音频文件缺失{s.missing_audio}条{kept}{speed}")
     return 1 if s.failed or s.missing_audio else 0
 
 
@@ -145,7 +153,7 @@ def main(argv: list[str] | None = None) -> int:
     p.set_defaults(func=cmd_collect)
 
     p = sub.add_parser("transcribe", help="把有音频、还没有逐字稿的视频转成文字")
-    p.add_argument("--limit", type=int, help="这次最多转多少条")
+    p.add_argument("--limit", type=_positive_int, help="这次最多转多少条")
     p.set_defaults(func=cmd_transcribe)
 
     args = parser.parse_args(argv)

@@ -294,15 +294,25 @@ def replace_comments(
     return n
 
 
-def save_transcript(conn: sqlite3.Connection, t: Transcript, commit: bool = True) -> None:
-    conn.execute(
-        """INSERT OR REPLACE INTO transcripts (platform, video_id, text, source, model, created_at)
-           VALUES (?,?,?,?,?,?)""",
+def save_transcript(
+    conn: sqlite3.Connection, t: Transcript, commit: bool = True, only_if_absent: bool = False
+) -> bool:
+    """保存逐字稿并把转写这一步记为完成。返回是否真的写入了。
+
+    only_if_absent=True：这条视频已经有逐字稿时不动它。检查和写入是同一条语句，
+    所以别的程序（比如同时在跑的采集）刚写进去的稿子不会被盖掉。
+    """
+    verb = "INSERT OR IGNORE" if only_if_absent else "INSERT OR REPLACE"
+    cur = conn.execute(
+        f"""{verb} INTO transcripts (platform, video_id, text, source, model, created_at)
+            VALUES (?,?,?,?,?,?)""",
         (t.platform, t.video_id, t.text, t.source, t.model, int(time.time())),
     )
+    wrote = cur.rowcount > 0
     mark(conn, t.platform, t.video_id, "transcript", commit=False)
     if commit:
         conn.commit()
+    return wrote
 
 
 def transcript_source(conn: sqlite3.Connection, platform: str, video_id: str) -> str | None:
@@ -369,12 +379,20 @@ def pending(conn: sqlite3.Connection, stage: str, platform: str | None = None) -
 
 
 def pending_transcripts(conn: sqlite3.Connection, limit: int | None = None) -> list[sqlite3.Row]:
-    """已经有音频、还没有逐字稿的视频。音频还没下的不算。"""
-    sql = """SELECT v.* FROM videos v
+    """已经有音频、还没有逐字稿的视频。音频还没下的不算。
+
+    没试过的排在前面，上次失败的排在后面：这样带数量上限运行时，
+    一条总是失败的音频不会一直占着位置让后面的轮不到。
+    只取转写要用的几列，不把每条视频的原始数据都读进内存。
+    """
+    if limit is not None and limit <= 0:
+        raise ValueError("limit必须大于0")
+    sql = """SELECT v.platform, v.video_id, v.audio_path, v.duration_seconds
+             FROM videos v
              LEFT JOIN progress p ON p.platform=v.platform AND p.video_id=v.video_id
-                  AND p.stage='transcript' AND p.status IN ('done','skipped')
-             WHERE p.video_id IS NULL AND v.audio_path != ''
-             ORDER BY v.platform, v.video_id"""
+                  AND p.stage='transcript'
+             WHERE v.audio_path != '' AND (p.status IS NULL OR p.status='failed')
+             ORDER BY (p.status IS NOT NULL), v.platform, v.video_id"""
     if limit:
         return conn.execute(sql + " LIMIT ?", (limit,)).fetchall()
     return conn.execute(sql).fetchall()

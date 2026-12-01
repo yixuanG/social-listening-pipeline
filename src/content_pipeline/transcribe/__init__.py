@@ -27,11 +27,20 @@ class Transcriber(Protocol):
 
 
 class BackendUnavailable(Exception):
-    """配置里选的转写方式在这台机器上用不了（没装、或系统不支持）。"""
+    """配置里选的转写方式在这台机器上用不了（没装、配置不对、或系统不支持）。整批停下。"""
+
+
+class Truncated(Exception):
+    """模型没有把这段音频转完就停了。残缺的稿子不能当成完成。"""
 
 
 def make(cfg: TranscribeConfig) -> Transcriber:
     if cfg.backend == "qwen-mlx":
+        if not cfg.language.strip():
+            raise BackendUnavailable(
+                "配置里[transcribe]的language必须填（例如\"Chinese\"）。"
+                "留空时模型会自己猜语言，实测会把夹着英文的中文句子整句翻译成英文。"
+            )
         from .qwen_mlx import QwenMlx
 
         return QwenMlx(cfg.model, cfg.language, cfg.context)
@@ -43,6 +52,7 @@ class Summary:
     done: int = 0
     failed: int = 0
     missing_audio: int = 0
+    kept_existing: int = 0
     audio_seconds: float = 0.0
     work_seconds: float = 0.0
     errors: list[str] = field(default_factory=list)
@@ -60,6 +70,9 @@ def run(
     一条失败不影响后面的。
     """
     s = Summary()
+    prepare = getattr(transcriber, "prepare", None)
+    if prepare:
+        prepare()  # 先确认能用（依赖装了、模型加载得了），不行就在动任何一条之前停下
     rows = db.pending_transcripts(conn, limit)
     log(f"待转写{len(rows)}条")
     for i, row in enumerate(rows, 1):
@@ -77,8 +90,8 @@ def run(
             text = transcriber.transcribe(path).strip()
             if not text:
                 raise ValueError("转写结果是空的")
-        except KeyboardInterrupt:
-            raise
+        except (KeyboardInterrupt, BackendUnavailable):
+            raise  # 不是这条音频的问题，不给它记失败
         except Exception as e:  # noqa: BLE001 一条坏音频不该打断整批
             conn.rollback()
             s.failed += 1
@@ -87,7 +100,14 @@ def run(
             log(f"  失败：{e}")
             continue
         used = time.monotonic() - start
-        db.save_transcript(conn, Transcript(platform, video_id, text, "local", transcriber.name))
+        wrote = db.save_transcript(
+            conn, Transcript(platform, video_id, text, "local", transcriber.name),
+            only_if_absent=True,
+        )
+        if not wrote:
+            s.kept_existing += 1
+            log("  转写期间这条视频已经有了别的逐字稿（比如刚取到的平台字幕），保留那一份")
+            continue
         s.done += 1
         s.work_seconds += used
         s.audio_seconds += row["duration_seconds"] or 0

@@ -23,3 +23,15 @@ def test_data_dir_inside_repo_is_rejected(tmp_path):
 def test_missing_config_gives_readable_error(tmp_path):
     with pytest.raises(config.ConfigError, match="config.example.toml"):
         config.load(tmp_path / "none.toml")
+
+
+def test_old_field_name_gives_a_readable_error(tmp_path):
+    p = tmp_path / "config.toml"
+    p.write_text(
+        f'data_dir = "{tmp_path / "d"}"\n[transcribe]\nbackend = "local"\nlocal_model = ""\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(config.ConfigError) as e:
+        config.load(p)
+    msg = str(e.value)
+    assert "local_model" in msg and "[transcribe]" in msg and "config.example.toml" in msg
