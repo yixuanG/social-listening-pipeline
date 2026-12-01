@@ -246,6 +246,10 @@ def test_tool_not_running_says_how_to_start_it(tmp_path):
         client.call("/douyin/detail", {"detail_id": VID}, "detail")
 
 
+def test_empty_session_value_is_not_a_login(tool, tmp_path):
+    assert not make(tool, tmp_path, cookie={"ttwid": "t", "sessionid": ""}).client.logged_in
+
+
 @pytest.mark.parametrize("cookie", [LOGIN, {"ttwid": "t", "sessionid_ss": "s"}])
 def test_login_lives_in_the_tool_and_never_passes_through_us(tool, tmp_path, cookie):
     tool.routes["/douyin/detail"] = [(aweme(), OK, "")]
@@ -383,10 +387,11 @@ def test_share_link_to_a_work_is_expanded(tool, tmp_path):
 
 
 @pytest.mark.parametrize("log, kind", [
-    ("Response Code: 403\n", RiskControl),
-    ("Response Code: 429\n", RiskControl),
-    ("[ERROR]: 请求超时\n", CollectError),
-    ("Response Code: 404\n", ItemUnavailable),
+    # 展开短链遇到非2xx时，工具的日志是这个样子（不是「Response Code: 403」）
+    ("[ERROR]:  响应码异常：HTTP Error 403: Forbidden\n", RiskControl),
+    ("[ERROR]:  响应码异常：HTTP Error 429: Too Many Requests\n", RiskControl),
+    ("[ERROR]:  请求超时：timed out\n", CollectError),
+    ("[ERROR]:  响应码异常：HTTP Error 404: Not Found\n", ItemUnavailable),
     ("", CollectError),
 ])
 def test_share_link_that_did_not_expand_is_judged_from_the_log(tool, tmp_path, log, kind):

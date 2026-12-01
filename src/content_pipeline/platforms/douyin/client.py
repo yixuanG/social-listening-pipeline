@@ -49,7 +49,9 @@ SMALL_REPLY_BYTES = 500
 DOWNLOAD_SECONDS = 900
 
 _ABORT_HEADER = re.compile(r"x-whale-throughput-abort-data'\s*:\s*'([A-Za-z0-9+/=_-]+)'")
-_HTTP_CODE = re.compile(r"Response Code:\s*(\d{3})")
+# 两种写法都要认：取数据的接口先记「Response Code: 403」；展开短链那条路遇到非2xx时
+# 不记这一行，只记「响应码异常：HTTP Error 403: ...」
+_HTTP_CODE = re.compile(r"(?:Response Code:|HTTP Error)\s*(\d{3})")
 _LENGTH = re.compile(r"'content-length'\s*:\s*'(\d+)'")
 
 
@@ -154,7 +156,10 @@ class Client:
         """
         if self._logged_in is None:
             cookie = self._request("GET", "/settings", None, 15).get("cookie")
-            text = " ".join(cookie) if isinstance(cookie, dict) else str(cookie or "")
+            if isinstance(cookie, dict):
+                text = " ".join(k for k, v in cookie.items() if v)
+            else:
+                text = str(cookie or "")
             self._logged_in = "sessionid" in text
         return self._logged_in
 
@@ -286,7 +291,7 @@ class Client:
             raise trouble
         url = str(reply.get("url") or "")
         if not url or url.strip() == text.strip() or "v.douyin.com" in url:
-            if "Response Code: 404" in log:
+            if "404" in _HTTP_CODE.findall(log):
                 raise ItemUnavailable("分享链接已失效")
             raise CollectError("分享链接没有展开成功")
         return url

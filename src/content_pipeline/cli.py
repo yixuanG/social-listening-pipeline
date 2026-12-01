@@ -111,6 +111,7 @@ def cmd_collect(cfg: config_mod.Config, args: argparse.Namespace) -> int:
         print("已经有一个采集在运行，等它结束再试。", file=sys.stderr)
         return 2
 
+    runner.reset_stop()  # 同一个进程里上一次采集留下的停止记号不带到这一次
     throttle = Throttle(cfg.limits.delay_min_seconds, cfg.limits.delay_max_seconds)
     if args.platform == "douyin":
         from pathlib import Path
@@ -142,7 +143,6 @@ def cmd_collect(cfg: config_mod.Config, args: argparse.Namespace) -> int:
         if not client.logged_in:
             print("没有登录信息：只能采指定的单条视频，取不到字幕，评论最多3条。")
 
-    runner.reset_stop()  # 同一个进程里上一次采集留下的停止记号不带到这一次
     previous = install_stop_handlers()
 
     try:
