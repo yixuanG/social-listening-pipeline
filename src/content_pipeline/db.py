@@ -368,6 +368,18 @@ def pending(conn: sqlite3.Connection, stage: str, platform: str | None = None) -
     return conn.execute(sql + " ORDER BY v.platform, v.video_id", args).fetchall()
 
 
+def pending_transcripts(conn: sqlite3.Connection, limit: int | None = None) -> list[sqlite3.Row]:
+    """已经有音频、还没有逐字稿的视频。音频还没下的不算。"""
+    sql = """SELECT v.* FROM videos v
+             LEFT JOIN progress p ON p.platform=v.platform AND p.video_id=v.video_id
+                  AND p.stage='transcript' AND p.status IN ('done','skipped')
+             WHERE p.video_id IS NULL AND v.audio_path != ''
+             ORDER BY v.platform, v.video_id"""
+    if limit:
+        return conn.execute(sql + " LIMIT ?", (limit,)).fetchall()
+    return conn.execute(sql).fetchall()
+
+
 def counts(conn: sqlite3.Connection) -> dict[str, int]:
     tables = ("runs", "creators", "videos", "comments", "transcripts", "relevance")
     return {t: conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in tables}

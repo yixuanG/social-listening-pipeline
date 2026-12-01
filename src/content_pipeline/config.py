@@ -21,8 +21,10 @@ class Limits:
 
 @dataclass(frozen=True)
 class Transcribe:
-    backend: str = "local"
-    local_model: str = ""
+    backend: str = "qwen-mlx"
+    model: str = "mlx-community/Qwen3-ASR-1.7B-8bit"
+    language: str = "Chinese"
+    context: str = ""
 
 
 @dataclass(frozen=True)
