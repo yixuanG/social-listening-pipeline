@@ -268,15 +268,18 @@ def test_failed_items_take_turns_under_a_limit(conn, tmp_path):
     for v in ("BV1", "BV2", "BV3"):
         add(conn, tmp_path, v)
     seen = []
-    for _ in range(4):
+    for round_no in range(1, 7):
         fake = Fake(fail={"BV1", "BV2", "BV3"})
         quiet(conn, fake, limit=1)
         seen += fake.seen
+        # 库里的时间只精确到秒，测试里几轮都在同一秒内，这里手动拉开先后
         conn.execute(
-            "UPDATE progress SET updated_at = updated_at + 1 WHERE video_id=?", (seen[-1],)
+            "UPDATE progress SET updated_at=? WHERE video_id=? AND stage='transcript'",
+            (round_no, seen[-1]),
         )
         conn.commit()
-    assert seen == ["BV1", "BV2", "BV3", "BV1"]  # 轮流重试，不是总盯着第一条
+    # 三条都失败过之后继续轮流，而不是总盯着第一条
+    assert seen == ["BV1", "BV2", "BV3", "BV1", "BV2", "BV3"]
 
 
 def test_chinese_config_with_almost_no_chinese_output_is_refused(conn, tmp_path):
