@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import tomllib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 
 DEFAULT_CONFIG_PATH = Path("~/.config/content-pipeline/config.toml")
@@ -21,8 +21,10 @@ class Limits:
 
 @dataclass(frozen=True)
 class Transcribe:
-    backend: str = "local"
-    local_model: str = ""
+    backend: str = "qwen-mlx"
+    model: str = "mlx-community/Qwen3-ASR-1.7B-8bit"
+    language: str = "Chinese"
+    context: str = ""
 
 
 @dataclass(frozen=True)
@@ -84,7 +86,21 @@ def load(path: Path | None = None) -> Config:
         raise ConfigError(f"data_dir不能放在仓库目录里：{data_dir}")
     return Config(
         data_dir=data_dir,
-        limits=Limits(**raw.get("limits", {})),
-        transcribe=Transcribe(**raw.get("transcribe", {})),
-        llm=LLM(**raw.get("llm", {})),
+        limits=_section(Limits, raw, "limits", path),
+        transcribe=_section(Transcribe, raw, "transcribe", path),
+        llm=_section(LLM, raw, "llm", path),
     )
+
+
+def _section(cls, raw: dict, name: str, path: Path):
+    """读配置里的一段。有不认识的项时说清楚是哪一项、在哪个文件，而不是抛一串看不懂的错误。"""
+    values = dict(raw.get(name, {}))
+    known = {f.name for f in fields(cls)}
+    unknown = sorted(set(values) - known)
+    if unknown:
+        raise ConfigError(
+            f"{path}的[{name}]里有不认识的项：{'、'.join(unknown)}。\n"
+            f"这一段现在支持：{'、'.join(sorted(known))}。"
+            "可能是版本更新后改了名字，请对照仓库里的config.example.toml修改。"
+        )
+    return cls(**values)

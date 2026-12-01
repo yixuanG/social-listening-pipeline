@@ -12,9 +12,13 @@ delay_max_seconds = 10
 keep_video = false       # false：转完音频就删原视频
 
 [transcribe]
-# local：本机模型；external：把音频放进待转写队列，由外部工具交回逐字稿
-backend = "local"
-local_model = ""
+# qwen-mlx：本机模型，只支持Apple芯片的Mac，需要先运行 uv sync --extra asr-mlx
+backend = "qwen-mlx"
+model = "mlx-community/Qwen3-ASR-1.7B-8bit"   # 第一次用会自动下载，约2.5GB
+# 视频主要说什么语言。一定要填：留空时模型遇到夹着英文的短句，会把整句中文翻译成英文。
+language = "Chinese"
+# 可选：博主名字、行业术语，用空格隔开。帮助模型把专有名词写对。
+context = ""
 
 [llm]
 # 主题相关性判断用。填任意一个OpenAI兼容的接口。

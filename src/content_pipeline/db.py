@@ -295,15 +295,25 @@ def replace_comments(
     return n
 
 
-def save_transcript(conn: sqlite3.Connection, t: Transcript, commit: bool = True) -> None:
-    conn.execute(
-        """INSERT OR REPLACE INTO transcripts (platform, video_id, text, source, model, created_at)
-           VALUES (?,?,?,?,?,?)""",
+def save_transcript(
+    conn: sqlite3.Connection, t: Transcript, commit: bool = True, only_if_absent: bool = False
+) -> bool:
+    """保存逐字稿并把转写这一步记为完成。返回是否真的写入了。
+
+    only_if_absent=True：这条视频已经有逐字稿时不动它。检查和写入是同一条语句，
+    所以别的程序（比如同时在跑的采集）刚写进去的稿子不会被盖掉。
+    """
+    verb = "INSERT OR IGNORE" if only_if_absent else "INSERT OR REPLACE"
+    cur = conn.execute(
+        f"""{verb} INTO transcripts (platform, video_id, text, source, model, created_at)
+            VALUES (?,?,?,?,?,?)""",
         (t.platform, t.video_id, t.text, t.source, t.model, int(time.time())),
     )
+    wrote = cur.rowcount > 0
     mark(conn, t.platform, t.video_id, "transcript", commit=False)
     if commit:
         conn.commit()
+    return wrote
 
 
 def transcript_source(conn: sqlite3.Connection, platform: str, video_id: str) -> str | None:
@@ -327,6 +337,32 @@ def set_audio_path(conn: sqlite3.Connection, platform: str, video_id: str, path:
     conn.commit()
 
 
+def mark_transcript_failed(
+    conn: sqlite3.Connection, platform: str, video_id: str, error: str
+) -> bool:
+    """给转写这一步记失败，但只在这条视频还没有逐字稿时才记。返回是否真的记了。
+
+    「有没有逐字稿」的判断和写入是同一条语句：别的程序恰好在这一刻写入了平台字幕，
+    也不会出现「稿子是完整的、状态却是失败」的记录。
+    """
+    cur = conn.execute(
+        """INSERT OR REPLACE INTO progress (platform, video_id, stage, status, error, updated_at)
+           SELECT ?, ?, 'transcript', 'failed', ?, ?
+           WHERE NOT EXISTS (SELECT 1 FROM transcripts WHERE platform=? AND video_id=?)""",
+        (platform, video_id, error[:500], _now_ms(), platform, video_id),
+    )
+    recorded = cur.rowcount > 0
+    if not recorded:
+        mark(conn, platform, video_id, "transcript", commit=False)
+    conn.commit()
+    return recorded
+
+
+def _now_ms() -> int:
+    """进度的更新时间，毫秒。只用来排先后（最久没试的先试），秒级在快速连续运行时分不出先后。"""
+    return time.time_ns() // 1_000_000
+
+
 def mark(
     conn: sqlite3.Connection,
     platform: str,
@@ -341,7 +377,7 @@ def mark(
     conn.execute(
         """INSERT OR REPLACE INTO progress (platform, video_id, stage, status, error, updated_at)
            VALUES (?,?,?,?,?,?)""",
-        (platform, video_id, stage, status, error, int(time.time())),
+        (platform, video_id, stage, status, error, _now_ms()),
     )
     if commit:
         conn.commit()
@@ -367,6 +403,26 @@ def pending(conn: sqlite3.Connection, stage: str, platform: str | None = None) -
         sql += " AND v.platform=?"
         args.append(platform)
     return conn.execute(sql + " ORDER BY v.platform, v.video_id", args).fetchall()
+
+
+def pending_transcripts(conn: sqlite3.Connection, limit: int | None = None) -> list[sqlite3.Row]:
+    """已经有音频、还没有逐字稿的视频。音频还没下的不算。
+
+    没试过的排在前面；失败过的排在后面，其中最久没试的先试。这样带数量上限运行时，
+    一条总是失败的音频不会一直占着位置让后面的轮不到。
+    只取转写要用的几列，不把每条视频的原始数据都读进内存。
+    """
+    if limit is not None and limit <= 0:
+        raise ValueError("limit必须大于0")
+    sql = """SELECT v.platform, v.video_id, v.audio_path, v.duration_seconds
+             FROM videos v
+             LEFT JOIN progress p ON p.platform=v.platform AND p.video_id=v.video_id
+                  AND p.stage='transcript'
+             WHERE v.audio_path != '' AND (p.status IS NULL OR p.status='failed')
+             ORDER BY (p.status IS NOT NULL), COALESCE(p.updated_at, 0), v.platform, v.video_id"""
+    if limit:
+        return conn.execute(sql + " LIMIT ?", (limit,)).fetchall()
+    return conn.execute(sql).fetchall()
 
 
 def counts(conn: sqlite3.Connection) -> dict[str, int]:
