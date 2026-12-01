@@ -176,9 +176,12 @@ def collect(
                             Transcript(platform, video_id, text, "platform_subtitle", source),
                             commit=False,
                         )
-                        if not db.is_done(conn, platform, video_id, "audio"):
-                            db.mark(conn, platform, video_id, "audio", status="skipped",
-                                    error="有字幕", commit=False)
+                    # 已经有逐字稿（不管哪来的）就不用下音频了
+                    if (f.transcript or keep_existing) and not db.is_done(
+                        conn, platform, video_id, "audio"
+                    ):
+                        db.mark(conn, platform, video_id, "audio", status="skipped",
+                                error="已有逐字稿", commit=False)
                 if is_new:
                     s.new_videos += 1
                 else:
@@ -197,11 +200,11 @@ def collect(
                 def do_comments(video: Video = video) -> None:
                     got = collector.comments(video, cfg.limits.comments_top_n)
                     had = db.comment_count(conn, platform, video.video_id)
-                    if len(got) < had:
-                        # 重取到的比已有的少（比如上次登录了、这次没登录）：保留已有的
-                        db.mark(conn, platform, video.video_id, "comments")
-                        return
-                    s.comments += db.replace_comments(conn, platform, video.video_id, got)
+                    # 重取到的比已有的少（比如上次登录了、这次没登录）：只添不删，
+                    # 既不丢已有的，也不漏新出现的。否则整批替换。
+                    s.comments += db.replace_comments(
+                        conn, platform, video.video_id, got, keep_old=len(got) < had
+                    )
 
                 attempt(ref, video_id, "comments", do_comments)
 

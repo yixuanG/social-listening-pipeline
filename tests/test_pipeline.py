@@ -280,14 +280,33 @@ def test_failed_comment_write_keeps_old_comments(conn, cfg):
     assert status == "failed"
 
 
-def test_fewer_comments_on_refresh_do_not_shrink_the_store(conn, cfg):
+def test_fewer_comments_on_refresh_are_merged_not_dropped(conn, cfg):
     full = Fake()
     full.comment_set = [Comment("bilibili", "", f"c{i}", "评论") for i in range(50)]
     run(conn, cfg, full, videos=["BV1"])
     anon = Fake()
-    anon.comment_set = [Comment("bilibili", "", f"c{i}", "评论") for i in range(3)]
+    anon.comment_set = [Comment("bilibili", "", "c0", "评论"), Comment("bilibili", "", "new", "新")]
     run(conn, cfg, anon, videos=["BV1"], refresh=True)
-    assert db.comment_count(conn, "bilibili", "BV1") == 50
+    ids = {r[0] for r in conn.execute("SELECT comment_id FROM comments WHERE video_id='BV1'")}
+    assert len(ids) == 51 and "new" in ids  # 已有的没丢，新出现的也收了
+
+
+def test_anonymous_comment_refusal_does_not_stop_other_work(conn, cfg):
+    fake = Fake(fail={("comments", "BV1"): ItemUnavailable("这一项需要登录才能取")})
+    s = run(conn, cfg, fake, creator="1")
+    assert s.stopped_reason == "" and s.new_videos == 3 and s.audio == 3
+
+
+def test_existing_transcript_means_no_audio_download_on_refresh(conn, cfg):
+    from content_pipeline.models import Transcript
+
+    first = Fake(fail={("audio", "BV1"): RuntimeError("567")})
+    run(conn, cfg, first, videos=["BV1"])  # 音频失败过
+    db.save_transcript(conn, Transcript("bilibili", "BV1", "人工校对稿", "external"))
+    later = Fake(subtitles={"BV1"})
+    run(conn, cfg, later, videos=["BV1"], refresh=True)
+    assert ("audio", "BV1") not in later.calls
+    assert db.is_done(conn, "bilibili", "BV1", "audio")
 
 
 def test_platform_subtitle_does_not_overwrite_existing_transcript(conn, cfg):

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import shutil
+import signal
 import subprocess
 import threading
 from collections.abc import Sequence
@@ -10,6 +12,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .errors import ToolMissing
+
+_DRAIN_SECONDS = 5  # 程序结束后，最多再等这么久把管道里剩下的输出读完
 
 
 @dataclass
@@ -32,6 +36,14 @@ def require(tool: str) -> str:
     return path
 
 
+def _kill_group(proc: subprocess.Popen) -> None:
+    """连同它启动的子进程一起终止。"""
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
 def run(
     args: list[str],
     timeout: float = 600,
@@ -40,57 +52,81 @@ def run(
 ) -> Result:
     """运行一个外部程序并等它结束。
 
-    abort_markers：程序的报错输出里一出现其中任何一个，就立刻终止它，不等它自己结束。
-    用来在外部工具「只打警告、继续往下请求」时及时停手。
+    abort_markers：程序的报错输出里一出现其中任何一个，就立刻终止它，不等它自己结束，
+    也不等它输出换行。用来在外部工具「只打警告、继续往下请求」时及时停手。
     超时或被终止时，已经收到的输出照样返回。
     """
     require(args[0])
-    proc = subprocess.Popen(
-        args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", cwd=cwd
-    )
-    out: list[str] = []
-    err: list[str] = []
+    out: list[bytes] = []
+    err: list[bytes] = []
     hit: list[str] = []
+    markers = [m.encode() for m in abort_markers]
+    keep = max((len(m) for m in markers), default=1) - 1  # 特征可能被拆在两块数据之间
 
-    def read_stdout() -> None:
-        for line in proc.stdout:  # type: ignore[union-attr]
-            out.append(line)
+    # 单独一个进程组：终止时能把它启动的子进程一并带走
+    proc = subprocess.Popen(
+        args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=cwd, start_new_session=True
+    )
 
-    def read_stderr() -> None:
-        for line in proc.stderr:  # type: ignore[union-attr]
-            err.append(line)
-            if not hit:
-                for m in abort_markers:
-                    if m in line:
-                        hit.append(m)
-                        proc.kill()
+    def read(fd: int, sink: list[bytes], watch: bool) -> None:
+        tail = b""
+        while True:
+            try:
+                chunk = os.read(fd, 65536)
+            except OSError:
+                return
+            if not chunk:
+                return
+            sink.append(chunk)
+            if watch and not hit:
+                window = tail + chunk
+                for m, text in zip(markers, abort_markers, strict=True):
+                    if m in window:
+                        hit.append(text)
+                        _kill_group(proc)
                         break
+                tail = window[-keep:] if keep else b""
 
-    threads = [
-        threading.Thread(target=read_stdout, daemon=True),
-        threading.Thread(target=read_stderr, daemon=True),
-    ]
-    for t in threads:
-        t.start()
+    threads: list[threading.Thread] = []
     timed_out = False
     try:
-        proc.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        proc.kill()
-        proc.wait()
+        threads = [
+            threading.Thread(target=read, args=(proc.stdout.fileno(), out, False), daemon=True),
+            threading.Thread(target=read, args=(proc.stderr.fileno(), err, bool(markers)),
+                             daemon=True),
+        ]
+        for t in threads:
+            t.start()
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
     except BaseException:
-        proc.kill()  # 被Ctrl-C打断时不留下还在请求的子进程
+        _kill_group(proc)  # 被Ctrl-C打断时不留下还在请求的子进程
         proc.wait()
         raise
+    # 主程序已结束或超时：把整个进程组清掉，管道才会关闭，读线程才能读到结尾
+    _kill_group(proc)
+    proc.wait()
     for t in threads:
-        t.join(timeout=5)
-    stderr = "".join(err)
+        t.join(timeout=_DRAIN_SECONDS)
+    for pipe in (proc.stdout, proc.stderr):
+        try:
+            pipe.close()
+        except OSError:
+            pass
+    stderr = b"".join(err).decode("utf-8", errors="replace")
     if timed_out:
         stderr += f"\n超过{timeout:.0f}秒没有结束"
+    if timed_out:
+        code = 124
+    elif hit:
+        code = 1
+    else:
+        code = proc.returncode
     return Result(
-        returncode=124 if timed_out else proc.returncode,
-        stdout="".join(out),
+        returncode=code,
+        stdout=b"".join(out).decode("utf-8", errors="replace"),
         stderr=stderr,
         aborted_on=hit[0] if hit else "",
         timed_out=timed_out,

@@ -30,12 +30,18 @@ AUDIO_FORMAT = "bestaudio[ext=m4a]/bestaudio/best"
 AUDIO_ATTEMPTS = 3
 BAD_SERVER_MARKER = "[download] Got error: HTTP Error 567"  # 只认下载阶段的567
 
+_VIDEO_PATH = re.compile(r"/video/(BV[0-9A-Za-z]{10}|av\d+)", re.I)
+
+
 def _canonical(ref: str) -> str:
-    """普通视频统一成带结尾斜杠的地址。不带斜杠时B站会先跳转一次，那次跳转yt-dlp不会等。"""
-    bv = bv_from(ref)
-    if bv:
-        return f"https://www.bilibili.com/video/{bv}/"
-    return ref if ref.startswith("http") else f"https://www.bilibili.com/video/{ref}/"
+    """普通视频统一成带结尾斜杠的地址。不带斜杠时B站会先跳转一次，那次跳转yt-dlp不会等。
+
+    只看地址里/video/后面的编号，不理会查询串里出现的别的编号。
+    """
+    if not ref.startswith("http"):
+        return f"https://www.bilibili.com/video/{ref}/"
+    m = _VIDEO_PATH.search(ref.split("?", 1)[0].split("#", 1)[0])
+    return f"https://www.bilibili.com/video/{m.group(1)}/" if m else ref
 
 
 class BilibiliCollector:
@@ -81,7 +87,7 @@ class BilibiliCollector:
 
     def video_id_of(self, ref: str) -> str | None:
         """不发请求就能从链接里看出视频编号时返回它。搜索结果是av号链接，看不出，返回None。"""
-        return bv_from(ref)
+        return bv_from(ref.split("?", 1)[0].split("#", 1)[0])
 
     # ---- 每条视频的三个动作 ----
 

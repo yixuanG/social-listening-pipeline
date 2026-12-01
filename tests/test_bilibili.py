@@ -366,9 +366,31 @@ def test_not_logged_in_code_means_login_lost(tmp_path):
     srv = http.server.HTTPServer(("127.0.0.1", 0), H)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     try:
-        with pytest.raises(LoginRequired):
-            Client(None, no_wait(), tmp_path / "t").get_json(
-                f"http://127.0.0.1:{srv.server_port}/x"
-            )
+        url = f"http://127.0.0.1:{srv.server_port}/x"
+        cookies = tmp_path / "bilibili.txt"
+        cookies.write_text("# Netscape HTTP Cookie File\n")
+        with pytest.raises(LoginRequired):  # 有登录信息却被告知未登录：失效了，整批停
+            Client(cookies, no_wait(), tmp_path / "t").get_json(url)
+        with pytest.raises(ItemUnavailable):  # 本来就没登录：只是这一项取不到
+            Client(None, no_wait(), tmp_path / "t").get_json(url)
     finally:
         srv.shutdown()
+
+
+def test_canonical_url_only_looks_at_the_video_path():
+    from content_pipeline.platforms.bilibili.collector import _canonical
+
+    assert _canonical("http://www.bilibili.com/video/av123") == (
+        "https://www.bilibili.com/video/av123/"
+    )
+    assert _canonical("https://www.bilibili.com/video/av123?from=BV13x41117TL") == (
+        "https://www.bilibili.com/video/av123/"
+    )
+    assert _canonical("BV13x41117TL") == "https://www.bilibili.com/video/BV13x41117TL/"
+    assert _canonical("https://www.bilibili.com/bangumi/play/ep1") == (
+        "https://www.bilibili.com/bangumi/play/ep1"
+    )
+
+
+def test_video_id_is_not_taken_from_the_query_string(collector):
+    assert collector.video_id_of("https://www.bilibili.com/video/av123?from=BV13x41117TL") is None

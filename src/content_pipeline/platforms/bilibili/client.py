@@ -170,7 +170,12 @@ class Client:
         if code in RISK_CODES:
             raise RiskControl(f"B站风控：返回码{code} {data.get('message', '')}")
         if code in LOGIN_CODES:
-            raise LoginRequired("B站提示未登录。登录信息可能已失效，请重新导出cookies/bilibili.txt")
+            if self.logged_in:
+                raise LoginRequired(
+                    "B站提示未登录。登录信息可能已失效，请重新导出cookies/bilibili.txt"
+                )
+            # 本来就没登录：只是这一项取不到，别的步骤和别的视频照常
+            raise ItemUnavailable("这一项需要登录才能取")
         if code in UNAVAILABLE_CODES:
             raise ItemUnavailable(f"返回码{code} {data.get('message', '')}")
         if code != 0:

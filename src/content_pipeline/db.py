@@ -271,9 +271,14 @@ def replace_comments(
     video_id: str,
     comments: Iterable[Comment],
     commit: bool = True,
+    keep_old: bool = False,
 ) -> int:
-    """用这一批评论替换这条视频原有的评论，并把评论这一步记为完成。"""
-    conn.execute("DELETE FROM comments WHERE platform=? AND video_id=?", (platform, video_id))
+    """用这一批评论替换这条视频原有的评论，并把评论这一步记为完成。
+
+    keep_old=True时只添加和更新，不删原有的。
+    """
+    if not keep_old:
+        conn.execute("DELETE FROM comments WHERE platform=? AND video_id=?", (platform, video_id))
     n = 0
     for c in comments:
         conn.execute(
