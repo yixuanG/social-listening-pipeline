@@ -36,6 +36,13 @@ def require(tool: str) -> str:
     return path
 
 
+_STOP_SIGNALS = {signal.SIGTERM, signal.SIGINT}
+
+
+def _unblock_in_child() -> None:
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, _STOP_SIGNALS)
+
+
 def _kill_group(proc: subprocess.Popen) -> None:
     """连同它启动的子进程一起终止。"""
     try:
@@ -88,10 +95,17 @@ def run(
     timed_out = False
     try:
         # 单独一个进程组：终止时能把它启动的子进程一并带走。
-        # 启动放在try里面：刚启动就被打断，也会走到下面的清理。
-        proc = subprocess.Popen(
-            args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=cwd, start_new_session=True
-        )
+        # 启动的这一小段时间里先挡住终止信号：否则信号正好落在「子进程已经起来、
+        # 还没记到proc里」的那一刻，清理时就不知道有这个子进程。挡住的信号不会丢，
+        # 放开后立刻送达，那时proc已经记好了。子进程里要把信号放开，不能继承这个设置。
+        blocked = signal.pthread_sigmask(signal.SIG_BLOCK, _STOP_SIGNALS)
+        try:
+            proc = subprocess.Popen(
+                args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=cwd,
+                start_new_session=True, preexec_fn=_unblock_in_child,
+            )
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, blocked)
         threads = [
             threading.Thread(target=read, args=(proc.stdout.fileno(), out, False), daemon=True),
             threading.Thread(target=read, args=(proc.stderr.fileno(), err, bool(markers)),
