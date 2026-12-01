@@ -53,7 +53,7 @@ def cmd_export(cfg: config_mod.Config, args: argparse.Namespace) -> int:
     print(f"导出{r.count}条视频：{r.csv_path}")
     if topic:
         print(
-            f"主题「{topic}」：滤掉{r.dropped_irrelevant}条，"
+            f"主题「{topic}」：滤掉{r.dropped}条，"
             f"另有{r.unjudged}条还没判过相关性（照常导出）"
         )
     return 0
@@ -163,7 +163,7 @@ def cmd_transcribe(cfg: config_mod.Config, args: argparse.Namespace) -> int:
 
 
 def cmd_relevance(cfg: config_mod.Config, args: argparse.Namespace) -> int:
-    from . import relevance
+    from . import relevance, runner
     from .relevance import llm
 
     conn = _open(cfg)
@@ -178,9 +178,11 @@ def cmd_relevance(cfg: config_mod.Config, args: argparse.Namespace) -> int:
     judge = None
     if not args.dry_run:
         try:
-            judge = llm.Judge(cfg.llm)
+            judge = llm.Judge(cfg.llm, sleep=runner.sleep)
         except llm.Unavailable as e:
             print(f"{e}\n这次只给规则能下结论的视频记结果。")
+    runner.reset_stop()
+    previous = install_stop_handlers()
     try:
         s = relevance.run(
             conn, cfg, judge, topic=args.topic, run_id=args.run, platform=args.platform,
@@ -190,6 +192,11 @@ def cmd_relevance(cfg: config_mod.Config, args: argparse.Namespace) -> int:
     except llm.Unavailable as e:
         print(f"大模型接口用不了，已停下：{e}", file=sys.stderr)
         return 2
+    except KeyboardInterrupt:
+        print("\n已中断。判完的已经存好，再次运行会接着判。", file=sys.stderr)
+        return 130
+    finally:
+        restore_handlers(previous)
     head = "试算（没有写库、没有调用大模型）：" if args.dry_run else ""
     print(
         f"\n{head}候选{s.candidates}条，规则判了{s.by_rule}条，大模型判了{s.by_llm}条"
@@ -223,7 +230,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--run", type=int, help="只导出某一次采集任务的视频")
     p.add_argument("--topic", help="按主题导出：默认滤掉判为不相关的")
     p.add_argument("--all", action="store_true", help="按主题导出时，不相关的也导出")
-    p.add_argument("--only-relevant", action="store_true", help="按主题导出时，只要判为相关的")
+    p.add_argument("--only-relevant", action="store_true",
+                   help="按主题导出时，沾边的也滤掉（还没判过的照常导出）")
     p.set_defaults(func=cmd_export)
 
     p = sub.add_parser("relevance", help="判断视频是否真的属于它的主题")

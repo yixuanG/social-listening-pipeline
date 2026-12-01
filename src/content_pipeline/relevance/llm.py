@@ -91,11 +91,23 @@ def excerpt(transcript: str) -> tuple[str, str]:
     return "\n[...省略...]\n".join(parts), "节选：开头、中间、结尾各一段"
 
 
+_TAG = re.compile(r"<\s*(/?)\s*video\s*>", re.I)
+
+
+def _defuse(text: str) -> str:
+    return _TAG.sub(lambda m: f"＜{m.group(1)}video＞", text or "")
+
+
 def build_messages(
     topic: Topic, bias: str, title: str, creator: str, description: str,
     tags: list[str], transcript: str,
 ) -> list[dict[str, str]]:
     body, note = excerpt(transcript)
+    # 素材里出现的分隔符拆掉，免得它冒充素材的结尾
+    title, creator, description, body = (
+        _defuse(x) for x in (title, creator, description, body)
+    )
+    tags = [_defuse(t) for t in tags]
     lines = [
         f"目标主题：{topic.name}",
         f"主题说明：{topic.description or '无'}",
@@ -120,23 +132,59 @@ _THINK = re.compile(r"<think>.*?</think>", re.S)
 _FENCE = re.compile(r"^```[a-zA-Z]*\s*|\s*```$")
 
 
+_NO_ANSWER = ("无法确定", "无法判断", "不能确定", "难以判断", "示例", "例如", "比如")
+
+
+def _pairs(pairs: list[tuple[str, object]]) -> dict:
+    keys = [k for k, _ in pairs]
+    if keys.count("verdict") > 1:
+        raise _BadOutput("同一个JSON里给了两个结论")
+    return dict(pairs)
+
+
 def parse(content: str) -> tuple[str, str]:
-    """从模型的回复里取出结论和理由。容忍代码块标记、前后多出的话、思考过程。"""
+    """从模型的回复里取出结论和理由。
+
+    容忍代码块标记、前后多出的话、思考过程。但结论必须唯一：给了几个不一样的结论、
+    JSON外面的话表示没有结论或只是举例、没写理由，都算没判出来（之后会重试）。
+    """
     text = _THINK.sub("", content or "").strip()
     text = _FENCE.sub("", text).strip()
-    start = text.find("{")
-    if start < 0:
-        raise _BadOutput("回复里没有JSON")
-    try:
-        obj, _ = json.JSONDecoder().raw_decode(text[start:])
-    except json.JSONDecodeError as e:
-        raise _BadOutput(f"JSON解析不了：{e}") from e
-    if not isinstance(obj, dict):
-        raise _BadOutput("回复不是JSON对象")
-    verdict = obj.get("verdict")
+    decoder = json.JSONDecoder(object_pairs_hook=_pairs)
+    found: list[dict] = []
+    outside, pos = [], 0
+    while True:
+        start = text.find("{", pos)
+        if start < 0:
+            outside.append(text[pos:])
+            break
+        outside.append(text[pos:start])
+        try:
+            obj, end = decoder.raw_decode(text, start)
+        except json.JSONDecodeError as e:
+            if not found:
+                raise _BadOutput(f"JSON解析不了：{e}") from e
+            pos = start + 1
+            continue
+        if isinstance(obj, dict) and "verdict" in obj:
+            found.append(obj)
+        pos = end
+    if not found:
+        raise _BadOutput("回复里没有带结论的JSON")
+    verdicts = {str(o.get("verdict")) for o in found}
+    if len(verdicts) > 1:
+        raise _BadOutput(f"回复里有相互矛盾的结论：{sorted(verdicts)}")
+    verdict = found[0].get("verdict")
     if verdict not in VERDICTS:
         raise _BadOutput(f"结论不在约定的三档里：{verdict!r}")
-    return verdict, str(obj.get("reason") or "")[:100]
+    rest = "".join(outside)
+    for mark in _NO_ANSWER:
+        if mark in rest:
+            raise _BadOutput(f"回复在JSON外面说了「{mark}」，结论不可信")
+    reason = str(found[0].get("reason") or "").strip()
+    if not reason:
+        raise _BadOutput("没有写理由")
+    return verdict, reason[:100]
 
 
 _MODERATION = ("content_management_policy", "inappropriate", "sensitive", "safety", "审核")

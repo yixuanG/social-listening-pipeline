@@ -13,7 +13,7 @@ import sqlite3
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
-from .. import db
+from .. import db, runner
 from ..config import Config
 from . import llm, rules
 from .rules import Topic
@@ -45,11 +45,12 @@ def topic_for(cfg: Config, name: str) -> Topic:
     return Topic(name, t.description, t.include, t.exclude, t.rule_shortcut)
 
 
-def fingerprint(topic: Topic, bias: str, has_transcript: bool) -> str:
-    """判的时候用到的口径。口径变了（改了主题说明、有了逐字稿），旧结论就算过期。"""
+def fingerprint(topic: Topic, bias: str, transcript: str) -> str:
+    """判的时候用到的口径和材料。改了主题说明、有了逐字稿、逐字稿换了内容，旧结论都算过期。"""
+    text_hash = hashlib.sha256(transcript.encode()).hexdigest()[:16] if transcript else ""
     payload = [
         llm.PROMPT_VERSION, rules.RULE_VERSION, topic.name, topic.description,
-        list(topic.include), list(topic.exclude), topic.rule_shortcut, bias, has_transcript,
+        list(topic.include), list(topic.exclude), topic.rule_shortcut, bias, text_hash,
     ]
     raw = json.dumps(payload, ensure_ascii=False, sort_keys=True)
     return hashlib.sha256(raw.encode()).hexdigest()[:12]
@@ -114,7 +115,7 @@ def _run(conn, cfg, judge, topic, run_id, platform, limit, refresh, stale_only,
         p, vid, name = row["platform"], row["video_id"], row["topic"]
         m = _material(conn, p, vid)
         t = topic_for(cfg, name)
-        fp = fingerprint(t, bias, bool(m["transcript"]))
+        fp = fingerprint(t, bias, m["transcript"])
         old = db.get_relevance(conn, p, vid, name)
         done = old is not None and old["status"] == "done"
         is_stale = done and old["prompt_hash"] != fp
@@ -136,6 +137,7 @@ def _run(conn, cfg, judge, topic, run_id, platform, limit, refresh, stale_only,
 
     busy_streak = 0
     for i, (_, p, vid, name, m, t, fp) in enumerate(todo, 1):
+        runner.check_stop()  # 收到Ctrl-C或kill：判完的已经存好，在这里退出
         ruled = rules.decide(t, m["title"], m["creator"], m["tags"], m["transcript"])
         if ruled.verdict:
             if not dry_run:

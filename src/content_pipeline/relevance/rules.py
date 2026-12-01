@@ -7,9 +7,10 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
-RULE_VERSION = "r1"
+RULE_VERSION = "r2"
 MIN_TRANSCRIPT_HITS = 3
 
 
@@ -32,23 +33,47 @@ class RuleResult:
     reason: str = ""
 
 
+def _ascii_word(ch: str) -> bool:
+    return ch.isascii() and ch.isalnum()
+
+
 def _norm(text: str) -> str:
-    """统一大小写和全角半角，去掉空白，方便比较。"""
-    out = []
+    """统一大小写和全角半角，去掉空白，方便比较。两个英文单词之间的空格留一个。"""
+    out: list[str] = []
+    gap = False
     for ch in text or "":
         code = ord(ch)
-        if code == 0x3000:
-            continue
         if 0xFF01 <= code <= 0xFF5E:
             ch = chr(code - 0xFEE0)
-        if ch.isspace():
+        if ch.isspace():  # 包括全角空格
+            gap = True
             continue
+        if gap and out and _ascii_word(out[-1]) and _ascii_word(ch):
+            out.append(" ")
+        gap = False
         out.append(ch.lower())
     return "".join(out)
 
 
 def _count(text: str, terms: tuple[str, ...]) -> int:
-    return sum(text.count(_norm(t)) for t in terms if _norm(t))
+    """text里提到这些词多少处。text要先经过_norm。
+
+    纯英文数字的词按整词匹配（「AI」不算在「chair」里）。互相重叠的命中只算一处，
+    所以同一个词写成「Python」「python」「ＰＹＴＨＯＮ」三种也不会重复计数。
+    """
+    spans: list[tuple[int, int]] = []
+    for key in filter(None, map(_norm, terms)):
+        if all(_ascii_word(c) or c == " " for c in key):
+            pattern = rf"(?<![a-z0-9]){re.escape(key)}(?![a-z0-9])"
+        else:
+            pattern = re.escape(key)
+        spans += [m.span() for m in re.finditer(pattern, text)]
+    count, last_end = 0, -1
+    for start, end in sorted(spans):
+        if start >= last_end:
+            count += 1
+        last_end = max(last_end, end)
+    return count
 
 
 def decide(
@@ -67,9 +92,10 @@ def decide(
     body = _norm(transcript)
     if not body:
         return RuleResult("")  # 没有逐字稿时不靠规则下结论
-    in_title_or_tags = _count(clean_title, topic.terms) > 0 or _count(
-        _norm(" ".join(tags)), topic.terms
-    ) > 0
+    # 标签逐个比，不把相邻的标签拼起来
+    in_title_or_tags = _count(clean_title, topic.terms) > 0 or any(
+        _count(_norm(tag), topic.terms) for tag in tags
+    )
     if not in_title_or_tags:
         return RuleResult("")
     if _count(body, tuple(topic.exclude)) > 0:
