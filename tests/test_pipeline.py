@@ -252,3 +252,69 @@ def test_wait_is_measured_from_the_end_of_the_previous_step(conn, cfg):
         videos=["BV1"], log=lambda m: None,
     )
     assert len(slept) == 2 and all(3 <= x <= 10 for x in slept)  # 评论前、音频前各等一次
+
+
+# ---- 第二轮代码审查指出的问题 ----
+
+
+def test_failed_comment_write_keeps_old_comments(conn, cfg):
+    run(conn, cfg, Fake(), videos=["BV1"])
+    # 让库拒绝第二条新评论，模拟写到一半出错
+    conn.execute(
+        "CREATE TRIGGER reject BEFORE INSERT ON comments WHEN NEW.comment_id='bad' "
+        "BEGIN SELECT RAISE(ABORT, '拒绝'); END"
+    )
+    conn.commit()
+    broken = Fake()
+    broken.comment_set = [
+        Comment("bilibili", "", "n1", "新1"),
+        Comment("bilibili", "", "bad", "新2"),
+    ]
+    s = run(conn, cfg, broken, videos=["BV1"], refresh=True)
+    assert s.failed == 1
+    rows = conn.execute("SELECT comment_id FROM comments WHERE video_id='BV1'").fetchall()
+    assert [r[0] for r in rows] == ["c1"]  # 旧评论原样保留，没有半批新评论
+    status = conn.execute(
+        "SELECT status FROM progress WHERE video_id='BV1' AND stage='comments'"
+    ).fetchone()[0]
+    assert status == "failed"
+
+
+def test_fewer_comments_on_refresh_do_not_shrink_the_store(conn, cfg):
+    full = Fake()
+    full.comment_set = [Comment("bilibili", "", f"c{i}", "评论") for i in range(50)]
+    run(conn, cfg, full, videos=["BV1"])
+    anon = Fake()
+    anon.comment_set = [Comment("bilibili", "", f"c{i}", "评论") for i in range(3)]
+    run(conn, cfg, anon, videos=["BV1"], refresh=True)
+    assert db.comment_count(conn, "bilibili", "BV1") == 50
+
+
+def test_platform_subtitle_does_not_overwrite_existing_transcript(conn, cfg):
+    from content_pipeline.models import Transcript
+
+    run(conn, cfg, Fake(), videos=["BV1"])
+    db.save_transcript(conn, Transcript("bilibili", "BV1", "人工校对稿", "external"))
+    run(conn, cfg, Fake(subtitles={"BV1"}), videos=["BV1"], refresh=True)
+    row = conn.execute("SELECT text, source FROM transcripts WHERE video_id='BV1'").fetchone()
+    assert tuple(row) == ("人工校对稿", "external")
+
+
+def test_refresh_retries_a_link_that_was_skipped_before(conn, cfg):
+    run(conn, cfg, Fake(fail={("fetch", "av1"): ItemUnavailable("已删除")}), topic="考研")
+    back = Fake()
+    run(conn, cfg, back, topic="考研", refresh=True)
+    assert ("fetch", "av1") in back.calls
+
+
+def test_keep_video_original_survives_a_failed_conversion(conn, cfg, monkeypatch):
+    from content_pipeline.config import Limits
+
+    def broken(src, dst, delete_source=True):
+        raise media.MediaError("转码失败")
+
+    monkeypatch.setattr(media, "to_speech_audio", broken)
+    keep = Config(data_dir=cfg.data_dir, limits=Limits(keep_video=True))
+    s = run(conn, keep, Fake(), videos=["BV1"])
+    assert s.failed == 1
+    assert (keep.audio_dir / "bilibili" / "original" / "BV1.m4a").exists()

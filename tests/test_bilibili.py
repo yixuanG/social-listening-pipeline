@@ -82,7 +82,7 @@ def test_risk_wins_when_both_markers_present():
 
 def test_failed_exit_is_not_success_even_with_json_on_stdout(monkeypatch, client):
     # 实测：搜索被412拦截时，yt-dlp退出码是1，但标准输出仍是一份合法JSON
-    monkeypatch.setattr(runner, "run", lambda args, timeout=0: runner.Result(
+    monkeypatch.setattr(runner, "run", lambda args, timeout=0, **kw: runner.Result(
         1, '{"entries": [null], "playlist_count": 0}', "ERROR: HTTP Error 412: Precondition Failed"
     ))
     with pytest.raises(RiskControl):
@@ -94,7 +94,7 @@ def test_cookie_file_is_never_handed_to_ytdlp_directly(monkeypatch, tmp_path):
     cookies.write_text("# Netscape HTTP Cookie File\n")
     seen = {}
 
-    def fake(args, timeout=0):
+    def fake(args, timeout=0, **kw):
         path = Path(args[args.index("--cookies") + 1])
         seen["path"], seen["content"] = path, path.read_text()
         path.write_text("被yt-dlp改写")
@@ -202,7 +202,7 @@ def test_bad_download_server_gives_up_after_limit(monkeypatch, tmp_path, collect
 
     def always(extra, timeout=900):
         calls.append(1)
-        raise CollectError("HTTP Error 567")
+        raise CollectError("[download] Got error: HTTP Error 567: Unknown Status")
 
     monkeypatch.setattr(collector.client, "ytdlp", always)
     with pytest.raises(CollectError):
@@ -227,7 +227,7 @@ def test_risk_control_during_download_is_never_retried(monkeypatch, tmp_path, co
 
 
 def test_risk_warning_with_exit_zero_still_stops(monkeypatch, client):
-    monkeypatch.setattr(runner, "run", lambda args, timeout=0: runner.Result(
+    monkeypatch.setattr(runner, "run", lambda args, timeout=0, **kw: runner.Result(
         0, "{}", "WARNING: [BiliBili] Unable to download JSON: HTTP Error 412: Precondition Failed"
     ))
     with pytest.raises(RiskControl):
@@ -236,7 +236,7 @@ def test_risk_warning_with_exit_zero_still_stops(monkeypatch, client):
 
 def test_ytdlp_ignores_user_config_and_gets_spacing_in_range(monkeypatch, tmp_path):
     seen = []
-    monkeypatch.setattr(runner, "run", lambda args, timeout=0: (
+    monkeypatch.setattr(runner, "run", lambda args, timeout=0, **kw: (
         seen.append(args) or runner.Result(0, "{}", "")
     ))
     c = Client(None, Throttle(3, 10, sleep=lambda s: None), tmp_path / "tmp")
@@ -305,3 +305,70 @@ def test_login_lost_is_reported_as_login_required(monkeypatch, tmp_path):
     ))
     with pytest.raises(LoginRequired):
         c.fetch("BV13x41117TL")
+
+
+# ---- 第二轮代码审查指出的问题 ----
+
+
+def test_567_outside_download_phase_is_not_retried(monkeypatch, tmp_path, collector):
+    calls = []
+
+    def boom(extra, timeout=900):
+        calls.append(1)
+        raise CollectError("Unable to download JSON metadata: HTTP Error 567")
+
+    monkeypatch.setattr(collector.client, "ytdlp", boom)
+    with pytest.raises(CollectError):
+        collector.audio(bilibili.normalize_video(info()), tmp_path / "work")
+    assert len(calls) == 1
+
+
+def test_audio_download_waits_before_media_and_uses_no_redirect_url(monkeypatch, tmp_path):
+    seen = []
+
+    def ok(extra, timeout=900):
+        seen.append(extra)
+        (Path(extra[extra.index("-o") + 1]).parent / "a.m4a").write_text("x")
+
+    c = BilibiliCollector(Client(None, Throttle(3, 10, sleep=lambda s: None), tmp_path / "t"))
+    monkeypatch.setattr(c.client, "ytdlp", ok)
+    c.audio(bilibili.normalize_video(info()), tmp_path / "work")
+    a = seen[0]
+    assert a[a.index("--sleep-interval") + 1] == "3"
+    assert a[a.index("--max-sleep-interval") + 1] == "10"
+    assert a[-1] == "https://www.bilibili.com/video/BV13x41117TL/"  # 带斜杠，免去一次跳转
+
+
+def test_fetch_uses_no_redirect_url(monkeypatch, collector):
+    seen = []
+    monkeypatch.setattr(
+        collector.client, "ytdlp_json", lambda extra: (seen.append(extra) or (info(), ""))
+    )
+    collector.fetch("https://www.bilibili.com/video/BV13x41117TL?spm=1")
+    assert seen[0][-1] == "https://www.bilibili.com/video/BV13x41117TL/"
+
+
+def test_not_logged_in_code_means_login_lost(tmp_path):
+    import http.server
+    import threading
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = '{"code": -101, "message": "账号未登录"}'.encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        with pytest.raises(LoginRequired):
+            Client(None, no_wait(), tmp_path / "t").get_json(
+                f"http://127.0.0.1:{srv.server_port}/x"
+            )
+    finally:
+        srv.shutdown()

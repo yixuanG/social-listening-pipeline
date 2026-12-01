@@ -43,6 +43,7 @@ LOGIN_LOST_MARKER = "Subtitles are only available when logged in"
 
 # 评论接口的返回码
 RISK_CODES = {-352, -401, -412, -509, -799}
+LOGIN_CODES = {-101}  # 账号未登录：有登录信息时出现，说明它失效了
 UNAVAILABLE_CODES = {-404, 12002, 12009, 12061}  # 视频不存在、评论区已关闭等
 
 
@@ -103,6 +104,7 @@ class Client:
 
         - 一次运行内部会发好几个请求，它们之间的间隔由--sleep-requests控制。
           yt-dlp只支持固定值，所以每次运行在设定范围里随机取一个。
+          这个间隔管不到yt-dlp内部的自动跳转；下载文件前的等待由调用方另传--sleep-interval。
         - --ignore-config：不读使用者自己的yt-dlp配置，免得那里的代理、cookie设置混进来。
         - yt-dlp退出时会回写cookie文件，所以每次给它一份临时副本。
         """
@@ -117,7 +119,8 @@ class Client:
                 shutil.copyfile(self.cookies_file, copy)
                 copy.chmod(0o600)
                 args += ["--cookies", str(copy)]
-            result = runner.run(args + extra, timeout=timeout)
+            # 报错输出里一出现风控特征就立刻终止yt-dlp，不等它继续往下请求
+            result = runner.run(args + extra, timeout=timeout, abort_markers=RISK_MARKERS)
         self.throttle.mark()
         # 有些请求失败yt-dlp只打警告、退出码仍是0，所以成功时也要查风控特征
         risk = find_risk(result.stderr)
@@ -166,6 +169,8 @@ class Client:
         code = data.get("code")
         if code in RISK_CODES:
             raise RiskControl(f"B站风控：返回码{code} {data.get('message', '')}")
+        if code in LOGIN_CODES:
+            raise LoginRequired("B站提示未登录。登录信息可能已失效，请重新导出cookies/bilibili.txt")
         if code in UNAVAILABLE_CODES:
             raise ItemUnavailable(f"返回码{code} {data.get('message', '')}")
         if code != 0:

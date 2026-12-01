@@ -300,6 +300,19 @@ def save_transcript(conn: sqlite3.Connection, t: Transcript, commit: bool = True
         conn.commit()
 
 
+def transcript_source(conn: sqlite3.Connection, platform: str, video_id: str) -> str | None:
+    row = conn.execute(
+        "SELECT source FROM transcripts WHERE platform=? AND video_id=?", (platform, video_id)
+    ).fetchone()
+    return row["source"] if row else None
+
+
+def comment_count(conn: sqlite3.Connection, platform: str, video_id: str) -> int:
+    return conn.execute(
+        "SELECT COUNT(*) FROM comments WHERE platform=? AND video_id=?", (platform, video_id)
+    ).fetchone()[0]
+
+
 def set_audio_path(conn: sqlite3.Connection, platform: str, video_id: str, path: str) -> None:
     conn.execute(
         "UPDATE videos SET audio_path=? WHERE platform=? AND video_id=?", (path, platform, video_id)

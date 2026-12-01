@@ -16,7 +16,7 @@ FORBIDDEN_NAMES = re.compile(
 )
 # 浏览器导出的cookie文件（Netscape格式）：7列，用制表符分开，不管文件叫什么名字
 NETSCAPE_COOKIE = re.compile(
-    r"^(#HttpOnly_)?[^\s#][^\t]*\t(TRUE|FALSE)\t[^\t]*\t(TRUE|FALSE)\t\d+\t[^\t]+\t.*$"
+    r"^(#HttpOnly_)?[^\s#][^\t]*\t(TRUE|FALSE)\t[^\t]*\t(TRUE|FALSE)\t\d*\t[^\t]+\t.*$"
 )
 ALLOWED = {"scripts/check_no_data.py", "tests/test_check_no_data.py"}
 # 常见的登录信息写法：后面跟着一段足够长的值才算

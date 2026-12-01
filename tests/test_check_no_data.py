@@ -21,6 +21,12 @@ def test_netscape_cookie_file_is_caught_whatever_its_name(tmp_path):
     assert code == 1 and "cookie" in out
 
 
+def test_session_cookie_without_expiry_is_caught(tmp_path):
+    line = "\t".join([".example.invalid", "TRUE", "/", "FALSE", "", "name", "value"])
+    code, _ = check(tmp_path, {"x/y.txt": line + "\n"})
+    assert code == 1
+
+
 def test_source_file_with_cookie_in_name_is_fine(tmp_path):
     code, out = check(tmp_path, {"nested/test_cookie_parser.py": "x = 1\n"})
     assert code == 0, out

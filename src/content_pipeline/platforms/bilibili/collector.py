@@ -28,7 +28,15 @@ AUDIO_FORMAT = "bestaudio[ext=m4a]/bestaudio/best"
 # 实测：B站每次给的下载服务器不一样，其中有的固定返回HTTP 567，换一台就好。
 # 这不是风控，所以只对这一种错误重试，每次重新取一遍下载地址，最多试这么多次。
 AUDIO_ATTEMPTS = 3
-BAD_SERVER_MARKER = "HTTP Error 567"
+BAD_SERVER_MARKER = "[download] Got error: HTTP Error 567"  # 只认下载阶段的567
+
+def _canonical(ref: str) -> str:
+    """普通视频统一成带结尾斜杠的地址。不带斜杠时B站会先跳转一次，那次跳转yt-dlp不会等。"""
+    bv = bv_from(ref)
+    if bv:
+        return f"https://www.bilibili.com/video/{bv}/"
+    return ref if ref.startswith("http") else f"https://www.bilibili.com/video/{ref}/"
+
 
 class BilibiliCollector:
     platform = PLATFORM
@@ -79,7 +87,7 @@ class BilibiliCollector:
 
     def fetch(self, ref: str) -> Fetched:
         """视频信息和字幕，一次yt-dlp调用。"""
-        url = ref if ref.startswith("http") else f"https://www.bilibili.com/video/{ref}"
+        url = _canonical(ref)
         info, stderr = self.client.ytdlp_json(
             ["--skip-download", "--no-playlist", "--write-subs", "--sub-langs", "all,-danmaku", url]
         )
@@ -131,7 +139,10 @@ class BilibiliCollector:
                 try:
                     self.client.ytdlp([
                         "-f", AUDIO_FORMAT, "--no-playlist",
-                        "-o", str(tmp / "%(id)s.%(ext)s"), video.url,
+                        # 取完下载地址到真正开始下载之间也要等
+                        "--sleep-interval", f"{self.throttle.min_seconds:g}",
+                        "--max-sleep-interval", f"{self.throttle.max_seconds:g}",
+                        "-o", str(tmp / "%(id)s.%(ext)s"), _canonical(video.url),
                     ])
                     break
                 except CollectError as e:

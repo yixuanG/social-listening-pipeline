@@ -98,6 +98,7 @@ def collect(
         except (RiskControl, LoginRequired):
             raise  # 不是这条视频的问题，不给它记任何状态
         except ItemUnavailable as e:
+            conn.rollback()  # 这一步写到一半的内容先丢掉，免得下面记状态时一起提交
             s.skipped += 1
             if video_id:
                 db.mark(conn, platform, video_id, stage, status="skipped", error=str(e))
@@ -107,6 +108,7 @@ def collect(
             streak = 0
             return False
         except Exception as e:  # noqa: BLE001 单条失败不该让整批中断
+            conn.rollback()  # 同上
             s.failed += 1
             s.errors.append(f"{video_id or ref} {stage}: {e}")
             if video_id:
@@ -138,7 +140,7 @@ def collect(
         for i, ref in enumerate(refs, 1):
             video_id = collector.video_id_of(ref) or db.alias(conn, platform, ref)
             log(f"[{i}/{len(refs)}] {video_id or ref}")
-            if not video_id and db.ref_skipped(conn, platform, ref):
+            if not video_id and not refresh and db.ref_skipped(conn, platform, ref):
                 continue  # 以前确认过不可用
 
             # 第一步：信息和字幕
@@ -163,7 +165,11 @@ def collect(
                     if f.creator:
                         db.upsert_creator(conn, f.creator, commit=False)
                     db.upsert_video(conn, f.video, s.run_id, commit=False)
-                    if f.transcript:
+                    # 已经有转写或人工校对的逐字稿时，不让平台字幕把它盖掉
+                    keep_existing = db.transcript_source(conn, platform, video_id) not in (
+                        None, "platform_subtitle",
+                    )
+                    if f.transcript and not keep_existing:
                         text, source = f.transcript
                         db.save_transcript(
                             conn,
@@ -190,6 +196,11 @@ def collect(
 
                 def do_comments(video: Video = video) -> None:
                     got = collector.comments(video, cfg.limits.comments_top_n)
+                    had = db.comment_count(conn, platform, video.video_id)
+                    if len(got) < had:
+                        # 重取到的比已有的少（比如上次登录了、这次没登录）：保留已有的
+                        db.mark(conn, platform, video.video_id, "comments")
+                        return
                     s.comments += db.replace_comments(conn, platform, video.video_id, got)
 
                 attempt(ref, video_id, "comments", do_comments)
@@ -205,11 +216,14 @@ def collect(
                         work.mkdir(parents=True, exist_ok=True)
                         raw = collector.audio(video, work)
                         try:
-                            media.to_speech_audio(raw, dst, delete_source=False)
+                            src = raw
                             if cfg.limits.keep_video:
+                                # 先把原始文件放到固定位置再转码：后面哪一步失败，原件都还在
                                 keep = cfg.audio_dir / platform / "original"
                                 keep.mkdir(parents=True, exist_ok=True)
-                                shutil.move(raw, keep / f"{video.video_id}{raw.suffix}")
+                                src = keep / f"{video.video_id}{raw.suffix}"
+                                shutil.move(raw, src)
+                            media.to_speech_audio(src, dst, delete_source=False)
                         finally:
                             shutil.rmtree(raw.parent, ignore_errors=True)
                     db.set_audio_path(conn, platform, video.video_id, str(dst))
