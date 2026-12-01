@@ -75,13 +75,21 @@ def classify_ytdlp_failure(stderr: str) -> Exception:
     return CollectError(tail[-300:])
 
 
+class _Abandoned(Exception):
+    """这次请求已经被放手了（超时或收到停止请求），不要再往下做。"""
+
+
 class _WaitBeforeRedirect(urllib.request.HTTPRedirectHandler):
     """跳转也是一次请求，跟随之前同样要等。"""
 
     def __init__(self, throttle: Throttle) -> None:
         self.throttle = throttle
+        self.abandoned = False
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if self.abandoned:
+            # 主线程已经不等这次请求了：不再跟随跳转，也不去动请求间隔的记录
+            raise _Abandoned
         self.throttle.mark()
         self.throttle.wait()
         return super().redirect_request(req, fp, code, msg, headers, newurl)
@@ -162,6 +170,8 @@ class Client:
         deadline = time.monotonic() + MAX_RESPONSE_SECONDS
         # 放手时不去关那个连接：另一个线程正在读，关它会一直等到那次读取结束。
         # 那个线程是后台线程，读完或超时后自己结束，不妨碍程序退出。
+        # 服务器一直慢慢滴数据时它会一直活着；不过超时算一次失败，连续3次失败整批就停，
+        # 所以这样的线程最多攒3个。放手之后它不会再跟随跳转、不会再动请求间隔。
         while worker.is_alive():
             runner.check_stop()
             if time.monotonic() > deadline:
@@ -183,14 +193,17 @@ class Client:
         jar = http.cookiejar.MozillaCookieJar()
         if self.cookies_file:
             jar.load(str(self.cookies_file), ignore_discard=True, ignore_expires=True)
-        opener = urllib.request.build_opener(
-            urllib.request.HTTPCookieProcessor(jar), _WaitBeforeRedirect(self.throttle)
-        )
+        redirects = _WaitBeforeRedirect(self.throttle)
+        opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar), redirects)
         req = urllib.request.Request(
             url, headers={"User-Agent": USER_AGENT, "Referer": "https://www.bilibili.com/"}
         )
         try:
-            body = self._fetch(opener, req, timeout)
+            try:
+                body = self._fetch(opener, req, timeout)
+            except BaseException:
+                redirects.abandoned = True
+                raise
             data = json.loads(body)
         except json.JSONDecodeError as e:
             # 被拦截时B站返回一个网页而不是JSON。也可能是维护页或内容不完整，
