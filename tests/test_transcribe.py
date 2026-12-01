@@ -396,3 +396,58 @@ def test_database_busy_while_recording_failure_does_not_stop_the_batch(conn, tmp
     fake = Fake(fail={"BV1"})
     s = quiet(conn, fake)
     assert fake.seen == ["BV1", "BV2"] and s.done == 1 and s.failed == 1
+
+
+# ---- 以下对应6.2 Sol第三轮审查指出的问题 ----
+
+
+def test_ctrl_c_swallowed_by_a_database_wait_still_stops_the_batch(conn, tmp_path, monkeypatch):
+    """等数据库锁时按了Ctrl-C：数据库那一层把它变成了「库被占用」错误。
+
+    不能因此接着转下一条，必须停下。
+    """
+    import os
+    import signal
+    import sqlite3
+
+    for v in ("BV1", "BV2"):
+        add(conn, tmp_path, v)
+
+    def interrupted_while_waiting(conn_, platform, video_id, error):
+        # 模拟：信号到达，处理函数照常抛出打断，但被数据库那一层吃掉，换成了库忙错误
+        try:
+            os.kill(os.getpid(), signal.SIGINT)
+            for _ in range(1000):
+                pass
+        except KeyboardInterrupt:
+            pass
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(db, "mark_transcript_failed", interrupted_while_waiting)
+    fake = Fake(fail={"BV1"})
+    with pytest.raises(KeyboardInterrupt):
+        quiet(conn, fake)
+    assert fake.seen == ["BV1"]  # 没有接着转第二条
+    assert db.counts(conn)["transcripts"] == 0
+
+
+def test_interrupt_watch_restores_the_previous_handler(conn):
+    import signal
+
+    before = signal.getsignal(signal.SIGINT)
+    quiet(conn, Fake())
+    assert signal.getsignal(signal.SIGINT) is before
+
+
+def test_progress_write_failure_is_reported(conn, tmp_path, monkeypatch):
+    import sqlite3
+
+    add(conn, tmp_path, "BV1")
+
+    def readonly(conn_, platform, video_id, error):
+        raise sqlite3.OperationalError("attempt to write a readonly database")
+
+    monkeypatch.setattr(db, "mark_transcript_failed", readonly)
+    lines = []
+    transcribe.run(conn, Fake(fail={"BV1"}), log=lines.append)
+    assert any("进度没有记上" in line and "readonly" in line for line in lines)

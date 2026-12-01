@@ -7,9 +7,12 @@
 from __future__ import annotations
 
 import re
+import signal
 import sqlite3
+import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
@@ -72,6 +75,44 @@ def make(cfg: TranscribeConfig) -> Transcriber:
     raise BackendUnavailable(f"不认识的转写方式：{cfg.backend}。目前支持：qwen-mlx")
 
 
+class _Interrupt:
+    """记下「用户按过Ctrl-C」。
+
+    平时按Ctrl-C会直接打断程序，不需要这个记号。但程序正在等数据库的锁时，
+    这次打断会被数据库那一层吃掉，变成一个普通的「库被占用」错误。有了这个记号，
+    处理那个错误时就能认出其实是用户要停，而不是接着转下一条。
+    """
+
+    def __init__(self) -> None:
+        self.requested = False
+
+    def check(self) -> None:
+        if self.requested:
+            raise KeyboardInterrupt
+
+
+@contextmanager
+def _watch_interrupt() -> Iterator[_Interrupt]:
+    state = _Interrupt()
+    if threading.current_thread() is not threading.main_thread():
+        yield state  # 信号处理方式只能在主线程里设置
+        return
+    previous = signal.getsignal(signal.SIGINT)
+
+    def handler(signum, frame):
+        state.requested = True
+        if callable(previous):
+            previous(signum, frame)  # 照常打断
+        else:
+            raise KeyboardInterrupt
+
+    signal.signal(signal.SIGINT, handler)
+    try:
+        yield state
+    finally:
+        signal.signal(signal.SIGINT, previous)
+
+
 @dataclass
 class Summary:
     done: int = 0
@@ -94,6 +135,17 @@ def run(
     每转完一条立刻写库并记完成，所以中途被打断最多重做正在转的那一条。
     一条失败不影响后面的。
     """
+    with _watch_interrupt() as interrupt:
+        return _run(conn, transcriber, limit, log, interrupt)
+
+
+def _run(
+    conn: sqlite3.Connection,
+    transcriber: Transcriber,
+    limit: int | None,
+    log: Callable[[str], None],
+    interrupt: _Interrupt,
+) -> Summary:
     s = Summary()
     rows = db.pending_transcripts(conn, limit)
     log(f"待转写{len(rows)}条")
@@ -113,11 +165,14 @@ def run(
         conn.rollback()
         try:
             return db.mark_transcript_failed(conn, platform, video_id, error)
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as e:
             conn.rollback()
+            interrupt.check()  # 等锁时被Ctrl-C打断也会走到这里：那就停，不接着转
+            log(f"  这条的进度没有记上（库正被占用或不可写）：{e}")
             return None
 
     for i, row in enumerate(rows, 1):
+        interrupt.check()
         platform, video_id = row["platform"], row["video_id"]
         path = Path(row["audio_path"])
         log(f"[{i}/{len(rows)}] {platform} {video_id}")
@@ -153,6 +208,7 @@ def run(
         except sqlite3.OperationalError as e:
             # 库被别的程序占着太久：这一条留到下次，不影响后面的
             conn.rollback()
+            interrupt.check()
             s.failed += 1
             s.errors.append(f"{platform} {video_id}: 存库失败：{e}")
             log(f"  存库失败（库正被别的程序占用），下次再转：{e}")
