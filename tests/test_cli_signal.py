@@ -76,8 +76,11 @@ def test_stop_request_between_start_and_registration_still_kills_child(monkeypat
             runner.request_stop()  # 子进程已起来，调用方还没拿到它
 
     monkeypatch.setattr(runner.subprocess, "Popen", PopenThenStop)
+    begin = time.monotonic()
     with pytest.raises(KeyboardInterrupt):
-        runner.run([sys.executable, "-c", "import time; time.sleep(60)"], timeout=120)
+        runner.run([sys.executable, "-c", "import time; time.sleep(600)"], timeout=900)
+    # 必须是被立刻终止的，而不是等子进程自己跑完
+    assert time.monotonic() - begin < 10
     time.sleep(0.3)
     assert started
     with pytest.raises(ProcessLookupError):
