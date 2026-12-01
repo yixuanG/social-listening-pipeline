@@ -94,23 +94,24 @@ class _Interrupt:
 @contextmanager
 def _watch_interrupt() -> Iterator[_Interrupt]:
     state = _Interrupt()
-    if threading.current_thread() is not threading.main_thread():
-        yield state  # 信号处理方式只能在主线程里设置
-        return
-    previous = signal.getsignal(signal.SIGINT)
-
-    def handler(signum, frame):
-        state.requested = True
-        if callable(previous):
-            previous(signum, frame)  # 照常打断
-        else:
-            raise KeyboardInterrupt
-
-    signal.signal(signal.SIGINT, handler)
+    previous = None
+    installed = False
     try:
+        if threading.current_thread() is threading.main_thread():  # 只能在主线程里设置
+            previous = signal.getsignal(signal.SIGINT)
+            # 调用方特意设成「忽略」或「系统默认」的，不去改它的行为
+            if callable(previous):
+
+                def handler(signum, frame):
+                    state.requested = True
+                    previous(signum, frame)  # 照常处理（通常是抛出打断）
+
+                signal.signal(signal.SIGINT, handler)
+                installed = True
         yield state
     finally:
-        signal.signal(signal.SIGINT, previous)
+        if installed:
+            signal.signal(signal.SIGINT, previous)
 
 
 @dataclass
@@ -136,7 +137,14 @@ def run(
     一条失败不影响后面的。
     """
     with _watch_interrupt() as interrupt:
-        return _run(conn, transcriber, limit, log, interrupt)
+        try:
+            summary = _run(conn, transcriber, limit, log, interrupt)
+            interrupt.check()  # 打断被别处接住没抛出来时，也不当成正常跑完
+            return summary
+        except BaseException:
+            # 被打断时可能正写到一半：先撤掉，免得调用方之后的提交把半截内容存进去
+            conn.rollback()
+            raise
 
 
 def _run(
@@ -200,6 +208,7 @@ def _run(
                 log(f"  失败：{e}")
             continue
         used = time.monotonic() - start
+        interrupt.check()  # 转完了但已经被要求停：不存，下次重转
         try:
             wrote = db.save_transcript(
                 conn, Transcript(platform, video_id, text, "local", transcriber.name),

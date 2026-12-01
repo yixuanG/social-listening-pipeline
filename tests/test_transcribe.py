@@ -451,3 +451,86 @@ def test_progress_write_failure_is_reported(conn, tmp_path, monkeypatch):
     lines = []
     transcribe.run(conn, Fake(fail={"BV1"}), log=lines.append)
     assert any("进度没有记上" in line and "readonly" in line for line in lines)
+
+
+# ---- 以下对应6.2 Sol第四轮确认指出的问题 ----
+
+
+def test_interrupt_in_the_middle_of_saving_leaves_nothing_uncommitted(conn, tmp_path, monkeypatch):
+    """存逐字稿存到一半被打断：调用方之后再提交，也不能把半截内容存进去。"""
+    add(conn, tmp_path, "BV1")
+
+    def half_written_then_interrupted(conn_, t, **kw):
+        conn_.execute(
+            "INSERT INTO transcripts (platform, video_id, text, source, model, created_at) "
+            "VALUES (?,?,?,?,?,0)", (t.platform, t.video_id, t.text, t.source, t.model),
+        )
+        raise KeyboardInterrupt  # 还没来得及记完成、也没提交
+
+    monkeypatch.setattr(db, "save_transcript", half_written_then_interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        quiet(conn, Fake())
+    conn.commit()  # 调用方接着用这个连接
+    assert db.counts(conn)["transcripts"] == 0
+
+
+def test_interrupt_in_the_middle_of_recording_failure_leaves_nothing(conn, tmp_path, monkeypatch):
+    add(conn, tmp_path, "BV1")
+
+    def half_written_then_interrupted(conn_, platform, video_id, error):
+        conn_.execute(
+            "INSERT OR REPLACE INTO progress (platform, video_id, stage, status, error, updated_at)"
+            " VALUES (?,?,'transcript','failed',?,0)", (platform, video_id, error),
+        )
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(db, "mark_transcript_failed", half_written_then_interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        quiet(conn, Fake(fail={"BV1"}))
+    conn.commit()
+    assert conn.execute(
+        "SELECT COUNT(*) FROM progress WHERE stage='transcript'"
+    ).fetchone()[0] == 0
+
+
+def test_interrupt_caught_elsewhere_still_prevents_saving_the_last_item(conn, tmp_path):
+    """处理函数没有抛出打断（比如调用方自己装的函数只是记一笔）：最后一条也不能照常存下。"""
+    import os
+    import signal
+
+    add(conn, tmp_path, "BV1")
+    noted = []
+    before = signal.signal(signal.SIGINT, lambda s, f: noted.append(s))
+
+    class InterruptedDuringLast(Fake):
+        def transcribe(self, audio_path):
+            os.kill(os.getpid(), signal.SIGINT)
+            for _ in range(1000):
+                pass
+            return super().transcribe(audio_path)
+
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            quiet(conn, InterruptedDuringLast())
+    finally:
+        signal.signal(signal.SIGINT, before)
+    assert noted and db.counts(conn)["transcripts"] == 0
+
+
+def test_ignored_sigint_stays_ignored(conn, tmp_path):
+    import os
+    import signal
+
+    add(conn, tmp_path, "BV1")
+    before = signal.signal(signal.SIGINT, signal.SIG_IGN)
+
+    class SignalDuring(Fake):
+        def transcribe(self, audio_path):
+            os.kill(os.getpid(), signal.SIGINT)
+            return super().transcribe(audio_path)
+
+    try:
+        assert quiet(conn, SignalDuring()).done == 1  # 调用方要忽略，就照常做完
+        assert signal.getsignal(signal.SIGINT) is signal.SIG_IGN
+    finally:
+        signal.signal(signal.SIGINT, before)
