@@ -53,6 +53,12 @@ CREATE TABLE IF NOT EXISTS run_videos (
     video_id TEXT NOT NULL,
     PRIMARY KEY (run_id, platform, video_id)
 );
+CREATE TABLE IF NOT EXISTS ref_alias (
+    platform TEXT NOT NULL,
+    ref      TEXT NOT NULL,           -- 列表或搜索结果里的链接
+    video_id TEXT NOT NULL,           -- 它对应的视频编号
+    PRIMARY KEY (platform, ref)
+);
 CREATE TABLE IF NOT EXISTS comments (
     platform     TEXT NOT NULL,
     video_id     TEXT NOT NULL,
@@ -176,6 +182,38 @@ def upsert_video(conn: sqlite3.Connection, v: Video, run_id: int | None = None) 
     mark(conn, v.platform, v.video_id, "metadata", commit=False)
     conn.commit()
     return not existed
+
+
+def link_run(conn: sqlite3.Connection, run_id: int, platform: str, video_id: str) -> None:
+    conn.execute(
+        "INSERT OR IGNORE INTO run_videos (run_id, platform, video_id) VALUES (?,?,?)",
+        (run_id, platform, video_id),
+    )
+    conn.commit()
+
+
+def get_video(conn: sqlite3.Connection, platform: str, video_id: str | None) -> sqlite3.Row | None:
+    if not video_id:
+        return None
+    return conn.execute(
+        "SELECT * FROM videos WHERE platform=? AND video_id=?", (platform, video_id)
+    ).fetchone()
+
+
+def alias(conn: sqlite3.Connection, platform: str, ref: str) -> str | None:
+    """有些链接本身看不出视频编号（比如B站搜索结果）。采过一次后记下对应关系，下次不用再请求。"""
+    row = conn.execute(
+        "SELECT video_id FROM ref_alias WHERE platform=? AND ref=?", (platform, ref)
+    ).fetchone()
+    return row["video_id"] if row else None
+
+
+def set_alias(conn: sqlite3.Connection, platform: str, ref: str, video_id: str) -> None:
+    conn.execute(
+        "INSERT OR REPLACE INTO ref_alias (platform, ref, video_id) VALUES (?,?,?)",
+        (platform, ref, video_id),
+    )
+    conn.commit()
 
 
 def replace_comments(conn: sqlite3.Connection, comments: Iterable[Comment]) -> int:

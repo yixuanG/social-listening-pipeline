@@ -49,6 +49,10 @@ class Config:
         return self.data_dir / "audio"
 
     @property
+    def cookies_dir(self) -> Path:
+        return self.data_dir / "cookies"
+
+    @property
     def export_dir(self) -> Path:
         return self.data_dir / "exports"
 

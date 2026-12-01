@@ -1,0 +1,145 @@
+"""B站的采集动作。由pipeline.py按步骤调用。"""
+
+from __future__ import annotations
+
+import math
+import re
+import shutil
+import tempfile
+from pathlib import Path
+
+from ...errors import ItemUnavailable
+from ...models import Comment, Video
+from ...pipeline import Fetched
+from ...subtitles import srt_to_text
+from ...throttle import Throttle
+from . import (
+    PLATFORM,
+    aid_from,
+    bv_from,
+    normalize_comments,
+    normalize_creator,
+    normalize_video,
+    subtitle_text,
+)
+from .client import LOGIN_LOST_MARKER, Client, CollectError, LoginRequired
+
+COMMENTS_PAGE_SIZE = 20
+# 实测：码率最低的那一档下载会被服务器拒绝（HTTP 567），所以取最好的一档。
+# 下载后会转成32k的MP3并删掉原文件，不多占硬盘。
+AUDIO_FORMAT = "bestaudio[ext=m4a]/bestaudio/best"
+
+
+class BilibiliCollector:
+    platform = PLATFORM
+
+    def __init__(self, client: Client, throttle: Throttle) -> None:
+        self.client = client
+        self.throttle = throttle
+
+    # ---- 找出要采哪些视频 ----
+
+    def refs_for_creator(self, creator: str) -> list[str]:
+        """博主的全部投稿。creator可以是数字编号或主页链接。"""
+        self._need_login("拉博主的全部投稿")
+        m = re.search(r"(\d{3,})", creator)
+        if not m:
+            raise ValueError(f"看不出博主编号：{creator}")
+        url = f"https://space.bilibili.com/{m.group(1)}/video"
+        self.throttle.wait()
+        data, _ = self.client.ytdlp_json(["--flat-playlist", url])
+        return self._video_urls(data)
+
+    def refs_for_topic(self, topic: str, limit: int) -> list[str]:
+        """按关键词搜索，取前limit条。yt-dlp的搜索不能选排序方式。"""
+        self._need_login("按关键词搜索")
+        self.throttle.wait()
+        data, _ = self.client.ytdlp_json(["--flat-playlist", f"bilisearch{limit}:{topic}"])
+        return self._video_urls(data)
+
+    @staticmethod
+    def _video_urls(data: dict) -> list[str]:
+        urls: list[str] = []
+        for entry in data.get("entries") or []:
+            if not entry:
+                continue
+            url = entry.get("url") or ""
+            # 合集、番剧、课程、音频稿件不是普通投稿，跳过
+            if entry.get("ie_key", "BiliBili") != "BiliBili" or "/video/" not in url:
+                continue
+            if url not in urls:
+                urls.append(url)
+        return urls
+
+    def video_id_of(self, ref: str) -> str | None:
+        """不发请求就能从链接里看出视频编号时返回它。搜索结果是av号链接，看不出，返回None。"""
+        return bv_from(ref)
+
+    # ---- 每条视频的三个动作 ----
+
+    def fetch(self, ref: str) -> Fetched:
+        """视频信息和字幕，一次yt-dlp调用。"""
+        url = ref if ref.startswith("http") else f"https://www.bilibili.com/video/{ref}"
+        info, stderr = self.client.ytdlp_json(
+            ["--skip-download", "--no-playlist", "--write-subs", "--sub-langs", "all,-danmaku", url]
+        )
+        if info.get("_type", "video") != "video" or info.get("extractor_key") != "BiliBili":
+            raise ItemUnavailable("不是普通投稿（合集、番剧、课程或互动视频）")
+        if self.client.logged_in and LOGIN_LOST_MARKER in stderr:
+            raise LoginRequired("登录信息已失效，请重新导出cookies/bilibili.txt")
+        video = normalize_video(info)
+        transcript = None
+        sub = subtitle_text(info)
+        if sub:
+            lang, srt = sub
+            text = srt_to_text(srt)
+            if text:
+                transcript = (text, f"bilibili:{lang}")
+            # 字幕正文已经取出来了，不在原始数据里再存一份
+            for items in (info.get("subtitles") or {}).values():
+                for item in items or []:
+                    item.pop("data", None)
+        return Fetched(video=video, creator=normalize_creator(info), transcript=transcript)
+
+    def comments(self, video: Video, top_n: int) -> list[Comment]:
+        """热度最高的前top_n条一级评论。"""
+        aid = aid_from(video.raw)
+        if not aid:
+            raise CollectError("原始数据里找不到评论接口要用的数字编号")
+        out: list[Comment] = []
+        pages = math.ceil(top_n / COMMENTS_PAGE_SIZE)
+        for pn in range(1, pages + 1):
+            if pn > 1:
+                self.throttle.wait()
+            data = self.client.get_json(
+                "https://api.bilibili.com/x/v2/reply"
+                f"?pn={pn}&ps={COMMENTS_PAGE_SIZE}&oid={aid}&type=1&sort=2"
+            )
+            batch = normalize_comments(video.video_id, data.get("replies") or [])
+            seen = {c.comment_id for c in out}
+            out += [c for c in batch if c.comment_id not in seen]
+            if len(data.get("replies") or []) < COMMENTS_PAGE_SIZE:
+                break
+        return out[:top_n]
+
+    def audio(self, video: Video, work_dir: Path) -> Path:
+        """只下载音频，不下画面。返回下载到的原始文件。"""
+        tmp = Path(tempfile.mkdtemp(prefix="dl-", dir=work_dir))
+        try:
+            self.client.ytdlp(
+                ["-f", AUDIO_FORMAT, "--no-playlist", "-o", str(tmp / "%(id)s.%(ext)s"), video.url]
+            )
+            files = [p for p in tmp.iterdir() if p.is_file() and not p.name.endswith(".part")]
+            if not files:
+                raise CollectError("yt-dlp没有报错，但没有下载到文件")
+        except BaseException:
+            shutil.rmtree(tmp, ignore_errors=True)  # 失败时不留下临时目录
+            raise
+        return max(files, key=lambda p: p.stat().st_size)
+
+    def _need_login(self, what: str) -> None:
+        if not self.client.logged_in:
+            raise LoginRequired(
+                f"B站{what}需要登录信息。请把浏览器导出的cookies.txt放到数据目录的"
+                "cookies/bilibili.txt。"
+            )

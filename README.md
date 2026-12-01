@@ -7,7 +7,7 @@
 | 部分 | 状态 |
 |---|---|
 | 库、统一数据格式、导出、断点续采 | 已完成 |
-| B站 | 数据转换已完成，采集进行中 |
+| B站 | 单条视频的信息、热评、音频已实测跑通；博主全部投稿、关键词搜索、字幕已写好，需要登录信息，待实测 |
 | 语音转文字 | 未开始 |
 | 主题相关性筛选 | 未开始 |
 | 抖音、小红书、视频号 | 未开始，可认领 |
@@ -33,7 +33,26 @@ uv run cpipe status     # 库里有多少数据、各步骤还剩多少
 uv run cpipe export     # 导出表格和每条视频的Markdown
 ```
 
-采集命令随各平台完成后补充。
+```bash
+uv run cpipe collect bilibili --video https://www.bilibili.com/video/BVxxxxxxxxxx
+uv run cpipe collect bilibili --creator https://space.bilibili.com/<博主编号>
+uv run cpipe collect bilibili --topic 关键词 --limit 30
+```
+
+中断后重新运行同一条命令，会从断点接着做，采过的不再请求。
+
+### B站的登录信息
+
+博主全部投稿、关键词搜索、字幕都需要登录。用浏览器插件把B站的cookie导出成`cookies.txt`（Netscape格式，只含bilibili.com），放到数据目录的`cookies/bilibili.txt`。建议用小号。没有这个文件时只能采指定的单条视频，且取不到字幕。
+
+### B站的已知限制
+
+| 限制 | 原因 |
+|---|---|
+| 收藏数、分享数为空 | yt-dlp不提供 |
+| 未登录时每条视频只能取到3条评论 | 平台限制 |
+| 多P视频只取第1P的字幕和音频 | 按一个BV号一条视频入库 |
+| 关键词搜索不能选排序方式 | yt-dlp的搜索不支持 |
 
 ## 代码和数据是分开的
 

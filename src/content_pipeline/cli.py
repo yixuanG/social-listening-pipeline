@@ -39,6 +39,47 @@ def cmd_export(cfg: config_mod.Config, args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_collect(cfg: config_mod.Config, args: argparse.Namespace) -> int:
+    from . import pipeline
+    from .throttle import Throttle
+
+    if not (args.creator or args.topic or args.video):
+        print("至少给一个：--creator、--topic、--video", file=sys.stderr)
+        return 2
+    throttle = Throttle(cfg.limits.delay_min_seconds, cfg.limits.delay_max_seconds)
+    if args.platform == "bilibili":
+        from .platforms.bilibili.client import Client, LoginRequired
+        from .platforms.bilibili.collector import BilibiliCollector
+
+        client = Client(cfg.cookies_dir / "bilibili.txt", cfg.limits.delay_min_seconds)
+        collector = BilibiliCollector(client, throttle)
+        if not client.logged_in:
+            print("没有登录信息：只能采指定的单条视频，且取不到字幕。")
+    else:
+        print(f"{args.platform}还没实现", file=sys.stderr)
+        return 2
+
+    conn = _open(cfg)
+    try:
+        s = pipeline.collect(
+            conn, cfg, collector, throttle,
+            creator=args.creator or "", topic=args.topic or "",
+            videos=args.video, limit=args.limit,
+        )
+    except LoginRequired as e:
+        print(e, file=sys.stderr)
+        return 2
+    print(
+        f"\n本次任务编号{s.run_id}：找到{s.found}条，新采{s.new_videos}条，以前采过{s.already_had}条，"
+        f"有字幕{s.with_subtitle}条，评论{s.comments}条，音频{s.audio}个，"
+        f"跳过{s.skipped}次，失败{s.failed}次"
+    )
+    if s.stopped_reason:
+        print(f"提前停止：{s.stopped_reason}")
+        return 3
+    return 1 if s.failed else 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="cpipe", description="四平台视频内容采集管线")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -50,6 +91,14 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--platform", choices=PLATFORMS)
     p.add_argument("--run", type=int, help="只导出某一次采集任务的视频")
     p.set_defaults(func=cmd_export)
+
+    p = sub.add_parser("collect", help="采集：信息、字幕、评论、音频")
+    p.add_argument("platform", choices=PLATFORMS)
+    p.add_argument("--creator", help="博主主页链接或编号，采全部投稿")
+    p.add_argument("--topic", help="主题关键词，按搜索结果采")
+    p.add_argument("--video", action="append", help="单条视频链接，可重复")
+    p.add_argument("--limit", type=int, default=50, help="按主题搜索时最多取多少条")
+    p.set_defaults(func=cmd_collect)
 
     args = parser.parse_args(argv)
     try:
