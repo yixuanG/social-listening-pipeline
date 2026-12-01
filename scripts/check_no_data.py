@@ -10,8 +10,15 @@ from pathlib import Path
 FORBIDDEN_SUFFIXES = {
     ".db", ".sqlite", ".sqlite3", ".mp3", ".mp4", ".m4a", ".wav", ".flv", ".p12", ".pem",
 }
-FORBIDDEN_NAMES = re.compile(r"(^|/)(config\.toml|\.env(\..*)?|[^/]*cookies?[^/]*)$", re.I)
-ALLOWED = {"scripts/check_no_data.py"}
+# 只按数据文件的扩展名拦cookie文件，免得误伤cookie_parser.py这类源码
+FORBIDDEN_NAMES = re.compile(
+    r"(^|/)(config\.toml|\.env(\..*)?|[^/]*cookies?[^/]*\.(txt|json|sqlite|db|dat))$", re.I
+)
+# 浏览器导出的cookie文件（Netscape格式）：7列，用制表符分开，不管文件叫什么名字
+NETSCAPE_COOKIE = re.compile(
+    r"^(#HttpOnly_)?[^\s#][^\t]*\t(TRUE|FALSE)\t[^\t]*\t(TRUE|FALSE)\t\d+\t[^\t]+\t.*$"
+)
+ALLOWED = {"scripts/check_no_data.py", "tests/test_check_no_data.py"}
 # 常见的登录信息写法：后面跟着一段足够长的值才算
 SECRET_PATTERNS = re.compile(
     r"(SESSDATA|bili_jct|sessionid|sessionid_ss|web_session|a1|ttwid|passport_csrf_token)"
@@ -45,6 +52,9 @@ def main() -> int:
         except UnicodeDecodeError:
             continue
         for i, line in enumerate(text.splitlines(), 1):
+            if NETSCAPE_COOKIE.match(line):
+                problems.append(f"{name}:{i}：像是浏览器导出的cookie文件")
+                break
             if SECRET_PATTERNS.search(line):
                 problems.append(f"{name}:{i}：像是登录信息")
     for p in problems:

@@ -12,7 +12,8 @@ from pathlib import Path
 from typing import Any
 
 from ... import runner
-from ...errors import ItemUnavailable, RiskControl
+from ...errors import ItemUnavailable, LoginRequired, RiskControl
+from ...throttle import Throttle
 
 USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
@@ -49,14 +50,20 @@ class CollectError(Exception):
     """没法归类的失败。记为failed，下次运行会重试。"""
 
 
-class LoginRequired(Exception):
-    """这个操作需要登录信息，但没有提供，或已经失效。"""
+__all__ = ["Client", "CollectError", "LoginRequired", "classify_ytdlp_failure"]
+
+
+def find_risk(stderr: str) -> str | None:
+    for m in RISK_MARKERS:
+        if m in stderr:
+            return m
+    return None
 
 
 def classify_ytdlp_failure(stderr: str) -> Exception:
-    for m in RISK_MARKERS:
-        if m in stderr:
-            return RiskControl(f"B站风控：{m}")
+    risk = find_risk(stderr)
+    if risk:
+        return RiskControl(f"B站风控：{risk}")
     for m in UNAVAILABLE_MARKERS:
         if m in stderr:
             return ItemUnavailable(m)
@@ -64,10 +71,28 @@ def classify_ytdlp_failure(stderr: str) -> Exception:
     return CollectError(tail[-300:])
 
 
+class _WaitBeforeRedirect(urllib.request.HTTPRedirectHandler):
+    """跳转也是一次请求，跟随之前同样要等。"""
+
+    def __init__(self, throttle: Throttle) -> None:
+        self.throttle = throttle
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        self.throttle.mark()
+        self.throttle.wait()
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 class Client:
-    def __init__(self, cookies_file: Path | None, sleep_requests: float = 3.0) -> None:
+    def __init__(self, cookies_file: Path | None, throttle: Throttle, tmp_root: Path) -> None:
         self.cookies_file = cookies_file if cookies_file and cookies_file.exists() else None
-        self.sleep_requests = sleep_requests
+        self.throttle = throttle
+        self.tmp_root = tmp_root
+        tmp_root.mkdir(parents=True, exist_ok=True)
+        tmp_root.chmod(0o700)
+        # 上次如果被强行杀掉，可能留下cookie副本，启动时清掉
+        for leftover in tmp_root.glob("cpipe-cookies-*"):
+            shutil.rmtree(leftover, ignore_errors=True)
 
     @property
     def logged_in(self) -> bool:
@@ -76,19 +101,28 @@ class Client:
     def ytdlp(self, extra: list[str], timeout: float = 900) -> runner.Result:
         """运行一次yt-dlp。失败时抛出分类好的异常。
 
-        yt-dlp退出时会回写cookie文件，所以每次给它一份临时副本。
+        - 一次运行内部会发好几个请求，它们之间的间隔由--sleep-requests控制。
+          yt-dlp只支持固定值，所以每次运行在设定范围里随机取一个。
+        - --ignore-config：不读使用者自己的yt-dlp配置，免得那里的代理、cookie设置混进来。
+        - yt-dlp退出时会回写cookie文件，所以每次给它一份临时副本。
         """
         args = [
-            "yt-dlp", "--no-progress",
+            "yt-dlp", "--ignore-config", "--no-progress",
             "--retries", "0", "--fragment-retries", "0", "--extractor-retries", "0",
-            "--sleep-requests", str(self.sleep_requests),
+            "--sleep-requests", f"{self.throttle.pick():.1f}",
         ]
-        with tempfile.TemporaryDirectory(prefix="cpipe-cookies-") as tmp:
+        with tempfile.TemporaryDirectory(prefix="cpipe-cookies-", dir=self.tmp_root) as tmp:
             if self.cookies_file:
                 copy = Path(tmp) / "cookies.txt"
                 shutil.copyfile(self.cookies_file, copy)
+                copy.chmod(0o600)
                 args += ["--cookies", str(copy)]
             result = runner.run(args + extra, timeout=timeout)
+        self.throttle.mark()
+        # 有些请求失败yt-dlp只打警告、退出码仍是0，所以成功时也要查风控特征
+        risk = find_risk(result.stderr)
+        if risk:
+            raise RiskControl(f"B站风控：{risk}")
         if not result.ok:
             # 出错时yt-dlp仍可能往标准输出打印一份合法的JSON，不能当成功
             raise classify_ytdlp_failure(result.stderr)
@@ -106,7 +140,9 @@ class Client:
         jar = http.cookiejar.MozillaCookieJar()
         if self.cookies_file:
             jar.load(str(self.cookies_file), ignore_discard=True, ignore_expires=True)
-        opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+        opener = urllib.request.build_opener(
+            urllib.request.HTTPCookieProcessor(jar), _WaitBeforeRedirect(self.throttle)
+        )
         req = urllib.request.Request(
             url, headers={"User-Agent": USER_AGENT, "Referer": "https://www.bilibili.com/"}
         )
@@ -122,8 +158,11 @@ class Client:
         try:
             data = json.loads(body)
         except json.JSONDecodeError as e:
-            # 被拦截时B站返回一个网页而不是JSON
-            raise RiskControl("B站风控：接口返回的不是JSON") from e
+            # 被拦截时B站返回一个网页而不是JSON。也可能是维护页或内容不完整，
+            # 分不清，保守起见同样整批停下。
+            raise RiskControl("接口返回的不是JSON（可能是验证页、维护页或内容不完整）") from e
+        finally:
+            self.throttle.mark()
         code = data.get("code")
         if code in RISK_CODES:
             raise RiskControl(f"B站风控：返回码{code} {data.get('message', '')}")

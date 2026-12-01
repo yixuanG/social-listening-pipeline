@@ -1,10 +1,12 @@
 """把一个平台的采集动作按步骤串起来：信息→评论→音频。
 
-每一步做完就记进度，开始前先查进度，所以中断后重新运行会从断点接着做。
+每一步的结果和「这一步做完了」的记号在同一次提交里写入，所以不管在哪一刻被中断，
+重新运行都会从断点接着做：做完的不重做，没做完的不会被当成做完。
 """
 
 from __future__ import annotations
 
+import json
 import shutil
 import sqlite3
 from collections.abc import Callable
@@ -14,7 +16,7 @@ from typing import Protocol
 
 from . import db, media
 from .config import Config
-from .errors import ItemUnavailable, RiskControl
+from .errors import ItemUnavailable, LoginRequired, RiskControl
 from .models import Comment, Creator, Transcript, Video
 from .throttle import Throttle
 
@@ -61,8 +63,6 @@ class TooManyFailures(Exception):
 
 
 def _row_to_video(row: sqlite3.Row) -> Video:
-    import json
-
     return Video(
         platform=row["platform"], video_id=row["video_id"], url=row["url"], title=row["title"],
         creator_id=row["creator_id"], published_at=row["published_at"],
@@ -81,30 +81,34 @@ def collect(
     topic: str = "",
     videos: list[str] | None = None,
     limit: int = 50,
+    refresh: bool = False,
     log: Callable[[str], None] = print,
 ) -> Summary:
+    """refresh=True：信息、字幕、评论重新取一遍（比如上次没登录，这次登录了）。音频不重下。"""
     platform = collector.platform
     s = Summary(run_id=db.start_run(conn, platform, creator=creator, topic=topic))
     streak = 0
 
-    def attempt(video_id: str | None, stage: str, action: Callable[[], None]) -> bool:
-        """做一步。返回是否成功。风控直接往上抛；连续失败太多也停。"""
+    def attempt(ref: str, video_id: str | None, stage: str, action: Callable[[], None]) -> bool:
+        """做一步。返回是否成功。风控和登录失效直接往上抛；连续失败太多也停。"""
         nonlocal streak
         try:
             throttle.wait()
             action()
-        except RiskControl:
-            raise
+        except (RiskControl, LoginRequired):
+            raise  # 不是这条视频的问题，不给它记任何状态
         except ItemUnavailable as e:
             s.skipped += 1
             if video_id:
                 db.mark(conn, platform, video_id, stage, status="skipped", error=str(e))
+            else:
+                db.skip_ref(conn, platform, ref, str(e))
             log(f"  跳过（{stage}）：{e}")
             streak = 0
             return False
         except Exception as e:  # noqa: BLE001 单条失败不该让整批中断
             s.failed += 1
-            s.errors.append(f"{video_id or '?'} {stage}: {e}")
+            s.errors.append(f"{video_id or ref} {stage}: {e}")
             if video_id:
                 db.mark(conn, platform, video_id, stage, status="failed", error=str(e)[:500])
             log(f"  失败（{stage}）：{e}")
@@ -112,24 +116,34 @@ def collect(
             if streak >= MAX_CONSECUTIVE_FAILURES:
                 raise TooManyFailures(f"连续{streak}次失败，先停下") from e
             return False
+        finally:
+            throttle.mark()  # 间隔从这一步结束时算起
         streak = 0
         return True
 
     try:
         refs: list[str] = list(videos or [])
-        if creator:
-            refs += [r for r in collector.refs_for_creator(creator) if r not in refs]
-        elif topic:
-            refs += [r for r in collector.refs_for_topic(topic, limit) if r not in refs]
+        if creator or topic:
+            throttle.wait()
+            found = (
+                collector.refs_for_creator(creator)
+                if creator
+                else collector.refs_for_topic(topic, limit)
+            )
+            throttle.mark()
+            refs += [r for r in found if r not in refs]
         s.found = len(refs)
         log(f"找到{s.found}条视频")
 
         for i, ref in enumerate(refs, 1):
             video_id = collector.video_id_of(ref) or db.alias(conn, platform, ref)
             log(f"[{i}/{len(refs)}] {video_id or ref}")
+            if not video_id and db.ref_skipped(conn, platform, ref):
+                continue  # 以前确认过不可用
 
             # 第一步：信息和字幕
-            if video_id and db.is_done(conn, platform, video_id, "metadata"):
+            have = bool(video_id) and db.is_done(conn, platform, video_id, "metadata")
+            if have and not refresh:
                 s.already_had += 1
                 db.link_run(conn, s.run_id, platform, video_id)
             else:
@@ -138,64 +152,79 @@ def collect(
                 def do_fetch(ref: str = ref, box: dict = box) -> None:
                     box["f"] = collector.fetch(ref)
 
-                if not attempt(video_id, "metadata", do_fetch):
+                if not attempt(ref, video_id, "metadata", do_fetch):
                     continue
                 f = box["f"]
                 video_id = f.video.video_id
-                db.set_alias(conn, platform, ref, video_id)
-                if db.is_done(conn, platform, video_id, "metadata"):
-                    s.already_had += 1  # 搜索结果的链接第一次见，但这条视频以前采过
-                else:
+                is_new = db.get_video(conn, platform, video_id) is None
+                # 信息、字幕、「有字幕所以不用下音频」这几样一起写入
+                with db.atomic(conn):
+                    db.set_alias(conn, platform, ref, video_id, commit=False)
+                    if f.creator:
+                        db.upsert_creator(conn, f.creator, commit=False)
+                    db.upsert_video(conn, f.video, s.run_id, commit=False)
+                    if f.transcript:
+                        text, source = f.transcript
+                        db.save_transcript(
+                            conn,
+                            Transcript(platform, video_id, text, "platform_subtitle", source),
+                            commit=False,
+                        )
+                        if not db.is_done(conn, platform, video_id, "audio"):
+                            db.mark(conn, platform, video_id, "audio", status="skipped",
+                                    error="有字幕", commit=False)
+                if is_new:
                     s.new_videos += 1
-                if f.creator:
-                    db.upsert_creator(conn, f.creator)
-                db.upsert_video(conn, f.video, s.run_id)
-                if f.transcript and not db.is_done(conn, platform, video_id, "transcript"):
-                    text, source = f.transcript
-                    db.save_transcript(
-                        conn, Transcript(platform, video_id, text, "platform_subtitle", source)
-                    )
-                    db.mark(conn, platform, video_id, "audio", status="skipped", error="有字幕")
+                else:
+                    s.already_had += 1
+                if f.transcript:
                     s.with_subtitle += 1
 
             row = db.get_video(conn, platform, video_id)
             if row is None:
-                continue  # 上次在第一步就被标记跳过的视频
+                continue  # 第一步就被标记跳过的视频
             video = _row_to_video(row)
 
             # 第二步：评论
-            if not db.is_done(conn, platform, video_id, "comments"):
+            if refresh or not db.is_done(conn, platform, video_id, "comments"):
 
                 def do_comments(video: Video = video) -> None:
-                    n = db.replace_comments(
-                        conn, collector.comments(video, cfg.limits.comments_top_n)
-                    )
-                    db.mark(conn, platform, video.video_id, "comments")
-                    s.comments += n
+                    got = collector.comments(video, cfg.limits.comments_top_n)
+                    s.comments += db.replace_comments(conn, platform, video.video_id, got)
 
-                attempt(video_id, "comments", do_comments)
+                attempt(ref, video_id, "comments", do_comments)
 
             # 第三步：音频。有字幕的视频这一步已标记跳过
             if not db.is_done(conn, platform, video_id, "audio"):
 
                 def do_audio(video: Video = video) -> None:
-                    cfg.audio_dir.mkdir(parents=True, exist_ok=True)
-                    raw = collector.audio(video, cfg.audio_dir)
-                    try:
-                        dst = cfg.audio_dir / platform / f"{video.video_id}.mp3"
-                        media.to_speech_audio(raw, dst, delete_source=not cfg.limits.keep_video)
-                    finally:
-                        if not cfg.limits.keep_video:
+                    dst = cfg.audio_dir / platform / f"{video.video_id}.mp3"
+                    # 上次可能在「文件已转好、还没登记」时被中断：文件在就不重下
+                    if not (dst.exists() and dst.stat().st_size > 0):
+                        work = cfg.tmp_dir
+                        work.mkdir(parents=True, exist_ok=True)
+                        raw = collector.audio(video, work)
+                        try:
+                            media.to_speech_audio(raw, dst, delete_source=False)
+                            if cfg.limits.keep_video:
+                                keep = cfg.audio_dir / platform / "original"
+                                keep.mkdir(parents=True, exist_ok=True)
+                                shutil.move(raw, keep / f"{video.video_id}{raw.suffix}")
+                        finally:
                             shutil.rmtree(raw.parent, ignore_errors=True)
                     db.set_audio_path(conn, platform, video.video_id, str(dst))
                     s.audio += 1
 
-                attempt(video_id, "audio", do_audio)
+                attempt(ref, video_id, "audio", do_audio)
 
     except RiskControl as e:
         s.stopped_reason = f"{e}。已停下，没有重试。过一段时间再运行，会从断点继续。"
+    except LoginRequired as e:
+        s.stopped_reason = str(e)
     except TooManyFailures as e:
         s.stopped_reason = str(e)
     finally:
+        # 被Ctrl-C打断时可能有写到一半的内容，先丢掉，免得下面这次提交把半截状态存进去
+        conn.rollback()
         db.finish_run(conn, s.run_id)
     return s

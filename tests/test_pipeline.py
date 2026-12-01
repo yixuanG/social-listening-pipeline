@@ -6,7 +6,7 @@ import pytest
 
 from content_pipeline import db, media, pipeline
 from content_pipeline.config import Config
-from content_pipeline.errors import ItemUnavailable, RiskControl
+from content_pipeline.errors import ItemUnavailable, LoginRequired, RiskControl
 from content_pipeline.models import Comment, Video
 from content_pipeline.throttle import Throttle
 
@@ -18,6 +18,7 @@ class Fake:
         self.calls = []
         self.subtitles = set(subtitles)
         self.fail = fail or {}
+        self.comment_set = [Comment("bilibili", "", "c1", "好", likes=1)]
 
     def _maybe_fail(self, action, key):
         self.calls.append((action, key))
@@ -25,9 +26,11 @@ class Fake:
             raise self.fail[(action, key)]
 
     def refs_for_creator(self, creator):
+        self.calls.append(("list", creator))
         return ["BV1", "BV2", "BV3"]
 
     def refs_for_topic(self, topic, limit):
+        self.calls.append(("search", topic))
         return ["av1", "av2"][:limit]
 
     def video_id_of(self, ref):
@@ -42,12 +45,15 @@ class Fake:
 
     def comments(self, video, top_n):
         self._maybe_fail("comments", video.video_id)
-        return [Comment("bilibili", video.video_id, "c1", "好", likes=1)]
+        return [
+            Comment("bilibili", video.video_id, c.comment_id, c.text, likes=c.likes)
+            for c in self.comment_set
+        ]
 
     def audio(self, video, work_dir):
         self._maybe_fail("audio", video.video_id)
         d = work_dir / f"dl-{video.video_id}"
-        d.mkdir(parents=True)
+        d.mkdir(parents=True, exist_ok=True)
         (d / "a.m4a").write_text("x")
         return d / "a.m4a"
 
@@ -79,7 +85,8 @@ def test_full_run_then_rerun_makes_no_requests(conn, cfg):
 
     again = Fake(subtitles={"BV2"})
     s2 = run(conn, cfg, again, creator="1")
-    assert again.calls == [] and s2.already_had == 3 and s2.new_videos == 0
+    # 博主的投稿列表每次都要重新取（否则发现不了新视频），但每条视频不再请求
+    assert again.calls == [("list", "1")] and s2.already_had == 3 and s2.new_videos == 0
     linked = conn.execute("SELECT COUNT(*) FROM run_videos WHERE run_id=?", (s2.run_id,))
     assert linked.fetchone()[0] == 3
 
@@ -90,6 +97,8 @@ def test_risk_control_stops_the_batch_and_resume_continues(conn, cfg):
     assert "412" in s.stopped_reason
     assert ("fetch", "BV3") not in fake.calls
     assert not db.is_done(conn, "bilibili", "BV2", "metadata")  # 风控不算这条视频的问题
+
+    assert conn.execute("SELECT COUNT(*) FROM progress WHERE video_id='BV2'").fetchone()[0] == 0
 
     resumed = Fake()
     s2 = run(conn, cfg, resumed, creator="1")
@@ -103,7 +112,7 @@ def test_unavailable_video_is_skipped_for_good(conn, cfg):
     assert s.skipped == 1 and s.new_videos == 2 and s.stopped_reason == ""
     again = Fake()
     run(conn, cfg, again, creator="1")
-    assert again.calls == []
+    assert again.calls == [("list", "1")]
 
 
 def test_failed_step_is_retried_next_run_without_redoing_others(conn, cfg):
@@ -126,4 +135,120 @@ def test_search_links_are_remembered(conn, cfg):
     run(conn, cfg, Fake(), topic="考研")
     again = Fake()
     s = run(conn, cfg, again, topic="考研")
-    assert again.calls == [] and s.already_had == 2
+    assert again.calls == [("search", "考研")] and s.already_had == 2
+
+
+# ---- 以下每条对应代码审查里指出的一个问题 ----
+
+
+def test_login_lost_stops_at_once_and_marks_nothing(conn, cfg):
+    fake = Fake(fail={("fetch", "BV1"): LoginRequired("登录信息已失效")})
+    s = run(conn, cfg, fake, creator="1")
+    assert "登录信息已失效" in s.stopped_reason and s.failed == 0
+    assert [c for c in fake.calls if c[0] == "fetch"] == [("fetch", "BV1")]
+    assert conn.execute("SELECT COUNT(*) FROM progress").fetchone()[0] == 0
+
+
+def test_interrupted_while_saving_subtitle_leaves_nothing_half_done(conn, cfg, monkeypatch):
+    """信息已写、字幕还没写的那一刻被打断：整步都不算做完，下次重做，字幕不会丢。"""
+    real = db.save_transcript
+
+    def die(*a, **k):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(db, "save_transcript", die)
+    with pytest.raises(KeyboardInterrupt):
+        run(conn, cfg, Fake(subtitles={"BV1"}), videos=["BV1"])
+    assert db.counts(conn)["videos"] == 0
+    assert not db.is_done(conn, "bilibili", "BV1", "metadata")
+
+    monkeypatch.setattr(db, "save_transcript", real)
+    again = Fake(subtitles={"BV1"})
+    run(conn, cfg, again, videos=["BV1"])
+    assert db.counts(conn)["transcripts"] == 1
+    assert ("audio", "BV1") not in again.calls
+
+
+def test_comments_and_their_done_mark_are_written_together(conn, cfg, monkeypatch):
+    real = db.mark
+
+    def die_on_comments(conn_, platform, video_id, stage, *a, **k):
+        if stage == "comments":
+            raise KeyboardInterrupt
+        return real(conn_, platform, video_id, stage, *a, **k)
+
+    monkeypatch.setattr(db, "mark", die_on_comments)
+    with pytest.raises(KeyboardInterrupt):
+        run(conn, cfg, Fake(), videos=["BV1"])
+    conn.rollback()
+    assert db.counts(conn)["comments"] == 0  # 没有「评论已入库但没记完成」的中间状态
+
+
+def test_refetching_comments_replaces_instead_of_piling_up(conn, cfg):
+    run(conn, cfg, Fake(), videos=["BV1"])
+    changed = Fake()
+    changed.comment_set = [Comment("bilibili", "", "c9", "新热评", likes=99)]
+    run(conn, cfg, changed, videos=["BV1"], refresh=True)
+    rows = conn.execute("SELECT comment_id FROM comments WHERE video_id='BV1'").fetchall()
+    assert [r[0] for r in rows] == ["c9"]
+
+
+def test_unavailable_search_link_is_remembered(conn, cfg):
+    fake = Fake(fail={("fetch", "av1"): ItemUnavailable("已删除")})
+    run(conn, cfg, fake, topic="考研")
+    again = Fake(fail={("fetch", "av1"): ItemUnavailable("已删除")})
+    run(conn, cfg, again, topic="考研")
+    assert ("fetch", "av1") not in again.calls
+
+
+def test_refresh_picks_up_subtitle_obtained_later(conn, cfg):
+    run(conn, cfg, Fake(), videos=["BV1"])  # 第一次没有字幕，下了音频
+    assert db.counts(conn)["transcripts"] == 0
+    plain = Fake(subtitles={"BV1"})
+    run(conn, cfg, plain, videos=["BV1"])
+    assert plain.calls == []  # 普通重跑仍然不发请求
+    later = Fake(subtitles={"BV1"})
+    s = run(conn, cfg, later, videos=["BV1"], refresh=True)
+    assert s.with_subtitle == 1 and db.counts(conn)["transcripts"] == 1
+    assert ("audio", "BV1") not in later.calls  # 音频不重下
+    assert db.counts(conn)["videos"] == 1 and s.new_videos == 0
+
+
+def test_audio_already_on_disk_is_registered_without_downloading(conn, cfg):
+    dst = cfg.audio_dir / "bilibili" / "BV1.mp3"
+    dst.parent.mkdir(parents=True)
+    dst.write_text("已经转好的音频")
+    fake = Fake()
+    run(conn, cfg, fake, videos=["BV1"])
+    assert ("audio", "BV1") not in fake.calls
+    assert db.get_video(conn, "bilibili", "BV1")["audio_path"] == str(dst)
+
+
+def test_keep_video_moves_original_to_a_known_place(conn, tmp_path, cfg):
+    from content_pipeline.config import Limits
+
+    keep = Config(data_dir=cfg.data_dir, limits=Limits(keep_video=True))
+    run(conn, keep, Fake(), videos=["BV1"])
+    assert (keep.audio_dir / "bilibili" / "original" / "BV1.m4a").exists()
+    assert not list(keep.tmp_dir.glob("dl-*"))
+
+
+def test_wait_is_measured_from_the_end_of_the_previous_step(conn, cfg):
+    """上一步本身花了很久，下一步之前仍然要等够间隔。"""
+    now = [0.0]
+    slept = []
+
+    def sleep(sec):
+        slept.append(sec)
+        now[0] += sec
+
+    class Slow(Fake):
+        def fetch(self, ref):
+            now[0] += 100  # 这一步花了100秒
+            return super().fetch(ref)
+
+    pipeline.collect(
+        conn, cfg, Slow(), Throttle(3, 10, sleep=sleep, clock=lambda: now[0]),
+        videos=["BV1"], log=lambda m: None,
+    )
+    assert len(slept) == 2 and all(3 <= x <= 10 for x in slept)  # 评论前、音频前各等一次

@@ -6,11 +6,13 @@ import json
 import sqlite3
 import time
 from collections.abc import Iterable
+from contextlib import contextmanager
 from pathlib import Path
 
 from .models import STAGES, Comment, Creator, Transcript, Video
 
-SCHEMA_VERSION = 1
+# 2：新增ref_alias、ref_skips两张表（只加表，旧库打开时自动补上）
+SCHEMA_VERSION = 2
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs (
@@ -57,6 +59,12 @@ CREATE TABLE IF NOT EXISTS ref_alias (
     platform TEXT NOT NULL,
     ref      TEXT NOT NULL,           -- 列表或搜索结果里的链接
     video_id TEXT NOT NULL,           -- 它对应的视频编号
+    PRIMARY KEY (platform, ref)
+);
+CREATE TABLE IF NOT EXISTS ref_skips (
+    platform TEXT NOT NULL,
+    ref      TEXT NOT NULL,           -- 看不出视频编号、且已确认不可用的链接
+    reason   TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (platform, ref)
 );
 CREATE TABLE IF NOT EXISTS comments (
@@ -115,10 +123,11 @@ def connect(db_path: Path) -> sqlite3.Connection:
 
 def init(conn: sqlite3.Connection) -> None:
     current = conn.execute("PRAGMA user_version").fetchone()[0]
-    if current not in (0, SCHEMA_VERSION):
+    if current > SCHEMA_VERSION:
         raise SchemaMismatch(
-            f"库的结构版本是{current}，代码需要{SCHEMA_VERSION}。请按合并请求里的迁移说明处理。"
+            f"库的结构版本是{current}，比代码认识的{SCHEMA_VERSION}新。请更新代码。"
         )
+    # 到目前为止的结构变化都只是加表，建表语句是「不存在才建」，旧库在这里自动升级
     conn.executescript(SCHEMA)
     conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
     conn.commit()
@@ -138,7 +147,21 @@ def finish_run(conn: sqlite3.Connection, run_id: int) -> None:
     conn.commit()
 
 
-def upsert_creator(conn: sqlite3.Connection, c: Creator) -> None:
+@contextmanager
+def atomic(conn: sqlite3.Connection):
+    """把几次写入并成一次提交：要么都写进去，要么都没写。中途被杀掉不会留下半截状态。
+
+    块里调用的写入函数要传commit=False。
+    """
+    try:
+        yield
+    except BaseException:
+        conn.rollback()
+        raise
+    conn.commit()
+
+
+def upsert_creator(conn: sqlite3.Connection, c: Creator, commit: bool = True) -> None:
     conn.execute(
         """INSERT INTO creators (platform, creator_id, name, followers, url)
            VALUES (?,?,?,?,?)
@@ -146,10 +169,13 @@ def upsert_creator(conn: sqlite3.Connection, c: Creator) -> None:
              name=excluded.name, followers=excluded.followers, url=excluded.url""",
         (c.platform, c.creator_id, c.name, c.followers, c.url),
     )
-    conn.commit()
+    if commit:
+        conn.commit()
 
 
-def upsert_video(conn: sqlite3.Connection, v: Video, run_id: int | None = None) -> bool:
+def upsert_video(
+    conn: sqlite3.Connection, v: Video, run_id: int | None = None, commit: bool = True
+) -> bool:
     """写入一条视频。返回True表示这条视频以前没采过。"""
     existed = (
         conn.execute(
@@ -180,16 +206,20 @@ def upsert_video(conn: sqlite3.Connection, v: Video, run_id: int | None = None) 
             (run_id, v.platform, v.video_id),
         )
     mark(conn, v.platform, v.video_id, "metadata", commit=False)
-    conn.commit()
+    if commit:
+        conn.commit()
     return not existed
 
 
-def link_run(conn: sqlite3.Connection, run_id: int, platform: str, video_id: str) -> None:
+def link_run(
+    conn: sqlite3.Connection, run_id: int, platform: str, video_id: str, commit: bool = True
+) -> None:
     conn.execute(
         "INSERT OR IGNORE INTO run_videos (run_id, platform, video_id) VALUES (?,?,?)",
         (run_id, platform, video_id),
     )
-    conn.commit()
+    if commit:
+        conn.commit()
 
 
 def get_video(conn: sqlite3.Connection, platform: str, video_id: str | None) -> sqlite3.Row | None:
@@ -208,36 +238,66 @@ def alias(conn: sqlite3.Connection, platform: str, ref: str) -> str | None:
     return row["video_id"] if row else None
 
 
-def set_alias(conn: sqlite3.Connection, platform: str, ref: str, video_id: str) -> None:
+def set_alias(
+    conn: sqlite3.Connection, platform: str, ref: str, video_id: str, commit: bool = True
+) -> None:
     conn.execute(
         "INSERT OR REPLACE INTO ref_alias (platform, ref, video_id) VALUES (?,?,?)",
         (platform, ref, video_id),
     )
+    if commit:
+        conn.commit()
+
+
+def skip_ref(conn: sqlite3.Connection, platform: str, ref: str, reason: str) -> None:
+    """记下一个看不出视频编号、且已确认不可用的链接，以后不再请求。"""
+    conn.execute(
+        "INSERT OR REPLACE INTO ref_skips (platform, ref, reason) VALUES (?,?,?)",
+        (platform, ref, reason),
+    )
     conn.commit()
 
 
-def replace_comments(conn: sqlite3.Connection, comments: Iterable[Comment]) -> int:
+def ref_skipped(conn: sqlite3.Connection, platform: str, ref: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM ref_skips WHERE platform=? AND ref=?", (platform, ref)
+    ).fetchone()
+    return row is not None
+
+
+def replace_comments(
+    conn: sqlite3.Connection,
+    platform: str,
+    video_id: str,
+    comments: Iterable[Comment],
+    commit: bool = True,
+) -> int:
+    """用这一批评论替换这条视频原有的评论，并把评论这一步记为完成。"""
+    conn.execute("DELETE FROM comments WHERE platform=? AND video_id=?", (platform, video_id))
     n = 0
     for c in comments:
         conn.execute(
             """INSERT OR REPLACE INTO comments (platform, video_id, comment_id, text, likes,
                  published_at, author_name, parent_id) VALUES (?,?,?,?,?,?,?,?)""",
-            (c.platform, c.video_id, c.comment_id, c.text, c.likes, c.published_at,
+            (platform, video_id, c.comment_id, c.text, c.likes, c.published_at,
              c.author_name, c.parent_id),
         )
         n += 1
-    conn.commit()
+    mark(conn, platform, video_id, "comments", commit=False)
+    if commit:
+        conn.commit()
     return n
 
 
-def save_transcript(conn: sqlite3.Connection, t: Transcript) -> None:
+def save_transcript(conn: sqlite3.Connection, t: Transcript, commit: bool = True) -> None:
     conn.execute(
         """INSERT OR REPLACE INTO transcripts (platform, video_id, text, source, model, created_at)
            VALUES (?,?,?,?,?,?)""",
         (t.platform, t.video_id, t.text, t.source, t.model, int(time.time())),
     )
     mark(conn, t.platform, t.video_id, "transcript", commit=False)
-    conn.commit()
+    if commit:
+        conn.commit()
 
 
 def set_audio_path(conn: sqlite3.Connection, platform: str, video_id: str, path: str) -> None:

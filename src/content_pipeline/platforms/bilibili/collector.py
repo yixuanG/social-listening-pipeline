@@ -8,11 +8,10 @@ import shutil
 import tempfile
 from pathlib import Path
 
-from ...errors import ItemUnavailable
+from ...errors import ItemUnavailable, LoginRequired
 from ...models import Comment, Video
 from ...pipeline import Fetched
 from ...subtitles import srt_to_text
-from ...throttle import Throttle
 from . import (
     PLATFORM,
     aid_from,
@@ -22,20 +21,21 @@ from . import (
     normalize_video,
     subtitle_text,
 )
-from .client import LOGIN_LOST_MARKER, Client, CollectError, LoginRequired
+from .client import LOGIN_LOST_MARKER, Client, CollectError
 
 COMMENTS_PAGE_SIZE = 20
-# 实测：码率最低的那一档下载会被服务器拒绝（HTTP 567），所以取最好的一档。
-# 下载后会转成32k的MP3并删掉原文件，不多占硬盘。
 AUDIO_FORMAT = "bestaudio[ext=m4a]/bestaudio/best"
-
+# 实测：B站每次给的下载服务器不一样，其中有的固定返回HTTP 567，换一台就好。
+# 这不是风控，所以只对这一种错误重试，每次重新取一遍下载地址，最多试这么多次。
+AUDIO_ATTEMPTS = 3
+BAD_SERVER_MARKER = "HTTP Error 567"
 
 class BilibiliCollector:
     platform = PLATFORM
 
-    def __init__(self, client: Client, throttle: Throttle) -> None:
+    def __init__(self, client: Client) -> None:
         self.client = client
-        self.throttle = throttle
+        self.throttle = client.throttle
 
     # ---- 找出要采哪些视频 ----
 
@@ -124,11 +124,20 @@ class BilibiliCollector:
 
     def audio(self, video: Video, work_dir: Path) -> Path:
         """只下载音频，不下画面。返回下载到的原始文件。"""
+        work_dir.mkdir(parents=True, exist_ok=True)
         tmp = Path(tempfile.mkdtemp(prefix="dl-", dir=work_dir))
         try:
-            self.client.ytdlp(
-                ["-f", AUDIO_FORMAT, "--no-playlist", "-o", str(tmp / "%(id)s.%(ext)s"), video.url]
-            )
+            for n in range(1, AUDIO_ATTEMPTS + 1):
+                try:
+                    self.client.ytdlp([
+                        "-f", AUDIO_FORMAT, "--no-playlist",
+                        "-o", str(tmp / "%(id)s.%(ext)s"), video.url,
+                    ])
+                    break
+                except CollectError as e:
+                    if BAD_SERVER_MARKER not in str(e) or n == AUDIO_ATTEMPTS:
+                        raise
+                    self.throttle.wait()
             files = [p for p in tmp.iterdir() if p.is_file() and not p.name.endswith(".part")]
             if not files:
                 raise CollectError("yt-dlp没有报错，但没有下载到文件")

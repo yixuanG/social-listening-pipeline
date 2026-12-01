@@ -22,6 +22,16 @@ def no_wait():
     return Throttle(0, 0, sleep=lambda s: None)
 
 
+@pytest.fixture
+def client(tmp_path):
+    return Client(None, no_wait(), tmp_path / "tmp")
+
+
+@pytest.fixture
+def collector(client):
+    return BilibiliCollector(client)
+
+
 def test_normalize_real_output():
     v = bilibili.normalize_video(info())
     assert (v.video_id, v.views, v.likes, v.comments_count) == ("BV13x41117TL", 5900, 24, 17)
@@ -70,13 +80,13 @@ def test_risk_wins_when_both_markers_present():
     assert isinstance(e, RiskControl)
 
 
-def test_failed_exit_is_not_success_even_with_json_on_stdout(monkeypatch):
+def test_failed_exit_is_not_success_even_with_json_on_stdout(monkeypatch, client):
     # 实测：搜索被412拦截时，yt-dlp退出码是1，但标准输出仍是一份合法JSON
     monkeypatch.setattr(runner, "run", lambda args, timeout=0: runner.Result(
         1, '{"entries": [null], "playlist_count": 0}', "ERROR: HTTP Error 412: Precondition Failed"
     ))
     with pytest.raises(RiskControl):
-        Client(None).ytdlp_json(["x"])
+        client.ytdlp_json(["x"])
 
 
 def test_cookie_file_is_never_handed_to_ytdlp_directly(monkeypatch, tmp_path):
@@ -91,7 +101,7 @@ def test_cookie_file_is_never_handed_to_ytdlp_directly(monkeypatch, tmp_path):
         return runner.Result(0, "{}", "")
 
     monkeypatch.setattr(runner, "run", fake)
-    Client(cookies).ytdlp_json(["x"])
+    Client(cookies, no_wait(), tmp_path / "tmp").ytdlp_json(["x"])
     assert seen["path"] != cookies and seen["content"].startswith("# Netscape")
     assert cookies.read_text() == "# Netscape HTTP Cookie File\n"
     assert not seen["path"].exists()
@@ -112,33 +122,34 @@ def test_listing_keeps_only_ordinary_videos():
     ]
 
 
-def test_creator_and_search_need_login():
-    c = BilibiliCollector(Client(None), no_wait())
+def test_creator_and_search_need_login(collector):
+    c = collector
     with pytest.raises(LoginRequired):
         c.refs_for_creator("313580179")
     with pytest.raises(LoginRequired):
         c.refs_for_topic("考研", 5)
 
 
-def test_fetch_rejects_non_ordinary(monkeypatch):
-    c = BilibiliCollector(Client(None), no_wait())
+def test_fetch_rejects_non_ordinary(monkeypatch, collector):
+    c = collector
     monkeypatch.setattr(c.client, "ytdlp_json", lambda extra: ({"_type": "playlist"}, ""))
     with pytest.raises(ItemUnavailable):
         c.fetch("BV13x41117TL")
 
 
-def test_fetch_with_subtitle(monkeypatch):
+def test_fetch_with_subtitle(monkeypatch, collector):
+    c = collector
     d = info()
     d["subtitles"]["zh-CN"] = [{"ext": "srt", "data": "1\n00:00:00,000 --> 00:00:01,000\n你好\n"}]
-    c = BilibiliCollector(Client(None), no_wait())
+    c = collector
     monkeypatch.setattr(c.client, "ytdlp_json", lambda extra: (d, ""))
     f = c.fetch("BV13x41117TL")
     assert f.transcript == ("你好", "bilibili:zh-CN")
     assert "data" not in f.video.raw["subtitles"]["zh-CN"][0]
 
 
-def test_comments_stop_at_top_n_and_page_end(monkeypatch):
-    c = BilibiliCollector(Client(None), no_wait())
+def test_comments_stop_at_top_n_and_page_end(monkeypatch, collector):
+    c = collector
     v = bilibili.normalize_video(info())
     calls = []
 
@@ -158,13 +169,139 @@ def test_comments_stop_at_top_n_and_page_end(monkeypatch):
     assert len(c.comments(v, 50)) == 1 and calls == [1]
 
 
-def test_failed_audio_download_leaves_no_temp_dir(monkeypatch, tmp_path):
-    c = BilibiliCollector(Client(None), no_wait())
+def test_failed_audio_download_leaves_no_temp_dir(monkeypatch, tmp_path, collector):
+    c = collector
 
     def boom(extra, timeout=900):
         raise CollectError("HTTP Error 567")
 
     monkeypatch.setattr(c.client, "ytdlp", boom)
+    (tmp_path / "work").mkdir()
     with pytest.raises(CollectError):
-        c.audio(bilibili.normalize_video(info()), tmp_path)
-    assert list(tmp_path.iterdir()) == []
+        c.audio(bilibili.normalize_video(info()), tmp_path / "work")
+    assert list((tmp_path / "work").iterdir()) == []
+
+
+def test_bad_download_server_is_retried_a_few_times(monkeypatch, tmp_path, collector):
+    calls = []
+
+    def flaky(extra, timeout=900):
+        calls.append(1)
+        if len(calls) < 3:
+            raise CollectError("[download] Got error: HTTP Error 567: Unknown Status")
+        out = Path(extra[extra.index("-o") + 1]).parent / "BV13x41117TL.m4a"
+        out.write_text("audio")
+
+    monkeypatch.setattr(collector.client, "ytdlp", flaky)
+    got = collector.audio(bilibili.normalize_video(info()), tmp_path / "work")
+    assert got.name == "BV13x41117TL.m4a" and len(calls) == 3
+
+
+def test_bad_download_server_gives_up_after_limit(monkeypatch, tmp_path, collector):
+    calls = []
+
+    def always(extra, timeout=900):
+        calls.append(1)
+        raise CollectError("HTTP Error 567")
+
+    monkeypatch.setattr(collector.client, "ytdlp", always)
+    with pytest.raises(CollectError):
+        collector.audio(bilibili.normalize_video(info()), tmp_path / "work")
+    assert len(calls) == 3 and list((tmp_path / "work").iterdir()) == []
+
+
+def test_risk_control_during_download_is_never_retried(monkeypatch, tmp_path, collector):
+    calls = []
+
+    def risk(extra, timeout=900):
+        calls.append(1)
+        raise RiskControl("412")
+
+    monkeypatch.setattr(collector.client, "ytdlp", risk)
+    with pytest.raises(RiskControl):
+        collector.audio(bilibili.normalize_video(info()), tmp_path / "work")
+    assert len(calls) == 1
+
+
+# ---- 以下每条对应代码审查里指出的一个问题 ----
+
+
+def test_risk_warning_with_exit_zero_still_stops(monkeypatch, client):
+    monkeypatch.setattr(runner, "run", lambda args, timeout=0: runner.Result(
+        0, "{}", "WARNING: [BiliBili] Unable to download JSON: HTTP Error 412: Precondition Failed"
+    ))
+    with pytest.raises(RiskControl):
+        client.ytdlp_json(["x"])
+
+
+def test_ytdlp_ignores_user_config_and_gets_spacing_in_range(monkeypatch, tmp_path):
+    seen = []
+    monkeypatch.setattr(runner, "run", lambda args, timeout=0: (
+        seen.append(args) or runner.Result(0, "{}", "")
+    ))
+    c = Client(None, Throttle(3, 10, sleep=lambda s: None), tmp_path / "tmp")
+    for _ in range(20):
+        c.ytdlp_json(["x"])
+    assert all("--ignore-config" in a for a in seen)
+    gaps = [float(a[a.index("--sleep-requests") + 1]) for a in seen]
+    assert all(3 <= g <= 10 for g in gaps) and len(set(gaps)) > 1
+
+
+def test_leftover_cookie_copies_are_removed_on_start(tmp_path):
+    stale = tmp_path / "tmp" / "cpipe-cookies-abc"
+    stale.mkdir(parents=True)
+    (stale / "cookies.txt").write_text("secret")
+    Client(None, no_wait(), tmp_path / "tmp")
+    assert not stale.exists()
+    assert (tmp_path / "tmp").stat().st_mode & 0o777 == 0o700
+
+
+def test_redirect_waits_before_following(tmp_path):
+    import http.server
+    import threading
+
+    times = []
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            times.append(self.path)
+            if self.path == "/a":
+                self.send_response(302)
+                self.send_header("Location", "/b")
+                self.end_headers()
+            else:
+                body = b'{"code": 0, "data": {"ok": 1}}'
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    slept = []
+    now = [0.0]
+
+    def sleep(s):
+        slept.append(s)
+        now[0] += s
+
+    c = Client(None, Throttle(3, 10, sleep=sleep, clock=lambda: now[0]), tmp_path / "tmp")
+    try:
+        assert c.get_json(f"http://127.0.0.1:{srv.server_port}/a") == {"ok": 1}
+    finally:
+        srv.shutdown()
+    assert times == ["/a", "/b"] and len(slept) == 1 and 3 <= slept[0] <= 10
+
+
+def test_login_lost_is_reported_as_login_required(monkeypatch, tmp_path):
+    cookies = tmp_path / "bilibili.txt"
+    cookies.write_text("# Netscape HTTP Cookie File\n")
+    c = BilibiliCollector(Client(cookies, no_wait(), tmp_path / "tmp"))
+    monkeypatch.setattr(c.client, "ytdlp_json", lambda extra: (
+        info(), "WARNING: [BiliBili] Subtitles are only available when logged in."
+    ))
+    with pytest.raises(LoginRequired):
+        c.fetch("BV13x41117TL")

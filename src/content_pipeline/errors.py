@@ -11,3 +11,7 @@ class ItemUnavailable(Exception):
 
 class ToolMissing(Exception):
     """外部工具没装。"""
+
+
+class LoginRequired(Exception):
+    """这个操作需要登录信息，但没有提供，或已经失效。整批立刻停下。"""

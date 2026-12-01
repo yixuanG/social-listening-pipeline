@@ -34,3 +34,11 @@ class Throttle:
                 waited = remaining
         self._last = self._clock()
         return waited
+
+    def mark(self) -> None:
+        """一次请求（或一串请求）刚结束时调用，间隔从这一刻算起。"""
+        self._last = self._clock()
+
+    def pick(self) -> float:
+        """在设定范围里随机取一个间隔值。"""
+        return random.uniform(self.min_seconds, self.max_seconds)

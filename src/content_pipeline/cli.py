@@ -40,35 +40,42 @@ def cmd_export(cfg: config_mod.Config, args: argparse.Namespace) -> int:
 
 
 def cmd_collect(cfg: config_mod.Config, args: argparse.Namespace) -> int:
+    import fcntl
+
     from . import pipeline
     from .throttle import Throttle
 
     if not (args.creator or args.topic or args.video):
         print("至少给一个：--creator、--topic、--video", file=sys.stderr)
         return 2
-    throttle = Throttle(cfg.limits.delay_min_seconds, cfg.limits.delay_max_seconds)
-    if args.platform == "bilibili":
-        from .platforms.bilibili.client import Client, LoginRequired
-        from .platforms.bilibili.collector import BilibiliCollector
-
-        client = Client(cfg.cookies_dir / "bilibili.txt", cfg.limits.delay_min_seconds)
-        collector = BilibiliCollector(client, throttle)
-        if not client.logged_in:
-            print("没有登录信息：只能采指定的单条视频，且取不到字幕。")
-    else:
+    if args.platform != "bilibili":
         print(f"{args.platform}还没实现", file=sys.stderr)
         return 2
 
-    conn = _open(cfg)
+    # 同一时间只允许一个采集在跑：两个一起跑会重复请求，间隔也不作数
+    cfg.data_dir.mkdir(parents=True, exist_ok=True)
+    lock = (cfg.data_dir / "collect.lock").open("w")
     try:
-        s = pipeline.collect(
-            conn, cfg, collector, throttle,
-            creator=args.creator or "", topic=args.topic or "",
-            videos=args.video, limit=args.limit,
-        )
-    except LoginRequired as e:
-        print(e, file=sys.stderr)
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("已经有一个采集在运行，等它结束再试。", file=sys.stderr)
         return 2
+
+    from .platforms.bilibili.client import Client
+    from .platforms.bilibili.collector import BilibiliCollector
+
+    throttle = Throttle(cfg.limits.delay_min_seconds, cfg.limits.delay_max_seconds)
+    client = Client(cfg.cookies_dir / "bilibili.txt", throttle, cfg.tmp_dir)
+    collector = BilibiliCollector(client)
+    if not client.logged_in:
+        print("没有登录信息：只能采指定的单条视频，取不到字幕，评论最多3条。")
+
+    conn = _open(cfg)
+    s = pipeline.collect(
+        conn, cfg, collector, throttle,
+        creator=args.creator or "", topic=args.topic or "",
+        videos=args.video, limit=args.limit, refresh=args.refresh,
+    )
     print(
         f"\n本次任务编号{s.run_id}：找到{s.found}条，新采{s.new_videos}条，以前采过{s.already_had}条，"
         f"有字幕{s.with_subtitle}条，评论{s.comments}条，音频{s.audio}个，"
@@ -98,6 +105,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--topic", help="主题关键词，按搜索结果采")
     p.add_argument("--video", action="append", help="单条视频链接，可重复")
     p.add_argument("--limit", type=int, default=50, help="按主题搜索时最多取多少条")
+    p.add_argument(
+        "--refresh", action="store_true",
+        help="信息、字幕、评论重新取一遍（比如上次没登录，这次登录了）。音频不重下",
+    )
     p.set_defaults(func=cmd_collect)
 
     args = parser.parse_args(argv)
