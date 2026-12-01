@@ -12,7 +12,8 @@ from typing import Any
 PLATFORMS = ("bilibili", "douyin", "xiaohongshu", "channels")
 
 # 一条视频依次经过的步骤，「进度」表按这个记录
-STAGES = ("metadata", "comments", "audio", "transcript", "relevance")
+# 相关性不在这里：它是按「视频+主题」记的，一条视频可以对应多个主题，状态记在relevance表里
+STAGES = ("metadata", "comments", "audio", "transcript")
 
 
 @dataclass

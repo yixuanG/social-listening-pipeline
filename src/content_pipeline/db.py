@@ -12,7 +12,20 @@ from pathlib import Path
 from .models import STAGES, Comment, Creator, Transcript, Video
 
 # 2：新增ref_alias、ref_skips两张表（只加表，旧库打开时自动补上）
-SCHEMA_VERSION = 2
+# 3：relevance表新增verdict、source、prompt_hash、raw_response、status、error、updated_at七列
+#    （只加列，旧库打开时自动补上；旧记录的verdict为空，按is_relevant理解）
+SCHEMA_VERSION = 3
+
+# relevance表里后加的列。旧库没有这些列，打开时逐个补上。
+RELEVANCE_ADDED_COLUMNS = {
+    "verdict": "TEXT NOT NULL DEFAULT ''",        # relevant / partial / irrelevant
+    "source": "TEXT NOT NULL DEFAULT ''",         # rule：规则直接下的结论；llm：大模型判的
+    "prompt_hash": "TEXT NOT NULL DEFAULT ''",    # 判的时候用的主题说明、提示词版本等的指纹
+    "raw_response": "TEXT NOT NULL DEFAULT ''",   # 大模型的原始回复（截短），排查用
+    "status": "TEXT NOT NULL DEFAULT 'done'",     # done / failed
+    "error": "TEXT NOT NULL DEFAULT ''",
+    "updated_at": "INTEGER NOT NULL DEFAULT 0",   # 毫秒
+}
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs (
@@ -91,7 +104,7 @@ CREATE TABLE IF NOT EXISTS relevance (
     platform    TEXT NOT NULL,
     video_id    TEXT NOT NULL,
     topic       TEXT NOT NULL,
-    is_relevant INTEGER NOT NULL,
+    is_relevant INTEGER,               -- 1：相关或沾边；0：不相关；空：还没判出来
     reason      TEXT NOT NULL DEFAULT '',
     model       TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (platform, video_id, topic)
@@ -123,15 +136,53 @@ def connect(db_path: Path) -> sqlite3.Connection:
 
 
 def init(conn: sqlite3.Connection) -> None:
-    current = conn.execute("PRAGMA user_version").fetchone()[0]
-    if current > SCHEMA_VERSION:
-        raise SchemaMismatch(
-            f"库的结构版本是{current}，比代码认识的{SCHEMA_VERSION}新。请更新代码。"
-        )
-    # 到目前为止的结构变化都只是加表，建表语句是「不存在才建」，旧库在这里自动升级
-    conn.executescript(SCHEMA)
-    conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
-    conn.commit()
+    """建库，或把旧库升到当前结构。
+
+    整个过程在一个写事务里：两个程序同时启动时后到的那个排队等，中途出错则原样退回。
+    调用时连接上不能有没提交的改动（这里不替调用方提交或撤销）。
+    """
+    if conn.in_transaction:
+        raise RuntimeError("db.init要在没有未提交改动的连接上调用")
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        current = conn.execute("PRAGMA user_version").fetchone()[0]
+        if current > SCHEMA_VERSION:
+            raise SchemaMismatch(
+                f"库的结构版本是{current}，比代码认识的{SCHEMA_VERSION}新。请更新代码。"
+            )
+        # 建表语句是「不存在才建」，缺的列逐个补上，所以旧库在这里自动升级
+        # 不用executescript：它会先自行提交，就不在这个事务里了
+        for statement in SCHEMA.split(";"):
+            if statement.strip():
+                conn.execute(statement)
+        info = {row[1]: row for row in conn.execute("PRAGMA table_info(relevance)")}
+        for column, definition in RELEVANCE_ADDED_COLUMNS.items():
+            if column not in info:
+                conn.execute(f"ALTER TABLE relevance ADD COLUMN {column} {definition}")
+        if info["is_relevant"][3]:  # 旧库里这一列不许为空，而「没判出来」需要留空
+            _rebuild_relevance(conn)
+        conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+
+
+def _rebuild_relevance(conn: sqlite3.Connection) -> None:
+    """SQLite不能直接去掉一列的「不许为空」，只能建一张新表把数据搬过去。在init的事务里执行。"""
+    create = SCHEMA[SCHEMA.index("CREATE TABLE IF NOT EXISTS relevance"):]
+    create = create[: create.index(");") + 1].replace(
+        "CREATE TABLE IF NOT EXISTS relevance", "CREATE TABLE relevance_new"
+    )
+    columns = ["platform", "video_id", "topic", "is_relevant", "reason", "model",
+               *RELEVANCE_ADDED_COLUMNS]
+    names = ", ".join(columns)
+    conn.execute(create)
+    for column, definition in RELEVANCE_ADDED_COLUMNS.items():
+        conn.execute(f"ALTER TABLE relevance_new ADD COLUMN {column} {definition}")
+    conn.execute(f"INSERT INTO relevance_new ({names}) SELECT {names} FROM relevance")
+    conn.execute("DROP TABLE relevance")
+    conn.execute("ALTER TABLE relevance_new RENAME TO relevance")
 
 
 def start_run(conn: sqlite3.Connection, platform: str, creator: str = "", topic: str = "") -> int:
@@ -423,6 +474,79 @@ def pending_transcripts(conn: sqlite3.Connection, limit: int | None = None) -> l
     if limit:
         return conn.execute(sql + " LIMIT ?", (limit,)).fetchall()
     return conn.execute(sql).fetchall()
+
+
+# ---- 主题相关性：按「视频+主题」记 ----
+
+
+def relevance_candidates(
+    conn: sqlite3.Connection,
+    topic: str | None = None,
+    run_id: int | None = None,
+    platform: str | None = None,
+) -> list[sqlite3.Row]:
+    """要判相关性的「视频+主题」。
+
+    - 指定了任务：这次任务的视频，主题用传入的，没传就用任务自己的主题。
+    - 只指定主题：所有按这个主题采的任务的视频。
+    - 都没指定：所有带主题的任务的视频，各用各的主题。
+    同一条视频出现在多个主题下时，每个主题各算一条。
+    """
+    sql = """SELECT DISTINCT v.platform, v.video_id, COALESCE(NULLIF(?, ''), r.topic) AS topic
+             FROM run_videos rv
+             JOIN runs r ON r.run_id = rv.run_id
+             JOIN videos v ON v.platform = rv.platform AND v.video_id = rv.video_id
+             WHERE COALESCE(NULLIF(?, ''), r.topic) != ''"""
+    args: list = [topic or "", topic or ""]
+    if run_id is not None:
+        sql += " AND r.run_id = ?"
+        args.append(run_id)
+    elif topic:
+        sql += " AND r.topic = ?"
+        args.append(topic)
+    if platform:
+        sql += " AND v.platform = ?"
+        args.append(platform)
+    return conn.execute(sql + " ORDER BY v.platform, v.video_id, topic", args).fetchall()
+
+
+def get_relevance(
+    conn: sqlite3.Connection, platform: str, video_id: str, topic: str
+) -> sqlite3.Row | None:
+    return conn.execute(
+        "SELECT * FROM relevance WHERE platform=? AND video_id=? AND topic=?",
+        (platform, video_id, topic),
+    ).fetchone()
+
+
+def save_relevance(
+    conn: sqlite3.Connection, platform: str, video_id: str, topic: str, verdict: str,
+    reason: str, model: str, source: str, prompt_hash: str, raw_response: str = "",
+) -> None:
+    """记下一条结论。相关和沾边都算is_relevant=1，导出时可以再细分。"""
+    conn.execute(
+        """INSERT OR REPLACE INTO relevance (platform, video_id, topic, is_relevant, reason,
+             model, verdict, source, prompt_hash, raw_response, status, error, updated_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,'done','',?)""",
+        (platform, video_id, topic, 0 if verdict == "irrelevant" else 1, reason, model,
+         verdict, source, prompt_hash, raw_response[:500], _now_ms()),
+    )
+    conn.commit()
+
+
+def mark_relevance_failed(
+    conn: sqlite3.Connection, platform: str, video_id: str, topic: str, error: str
+) -> None:
+    """记下这一条没判出来。已经有结论的不动（比如重判时出错，保留原来的结论）。"""
+    conn.execute(
+        """INSERT INTO relevance (platform, video_id, topic, is_relevant, status, error, updated_at)
+           VALUES (?,?,?,NULL,'failed',?,?)
+           ON CONFLICT(platform, video_id, topic) DO UPDATE SET
+             error=excluded.error, updated_at=excluded.updated_at,
+             status=CASE WHEN relevance.status='done' THEN 'done' ELSE 'failed' END""",
+        (platform, video_id, topic, error[:500], _now_ms()),
+    )
+    conn.commit()
 
 
 def counts(conn: sqlite3.Connection) -> dict[str, int]:

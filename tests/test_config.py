@@ -35,3 +35,23 @@ def test_old_field_name_gives_a_readable_error(tmp_path):
         config.load(p)
     msg = str(e.value)
     assert "local_model" in msg and "[transcribe]" in msg and "config.example.toml" in msg
+
+
+def test_topics_section(tmp_path):
+    p = tmp_path / "config.toml"
+    p.write_text(
+        f'data_dir = "{tmp_path / "d"}"\n[llm]\nrecall_bias = "strict"\n'
+        '[topics."考研数学"]\ndescription = "数一二三"\ninclude = ["线代"]\n',
+        encoding="utf-8",
+    )
+    cfg = config.load(p)
+    assert cfg.llm.recall_bias == "strict"
+    assert cfg.topics["考研数学"].include == ("线代",) and cfg.topics["考研数学"].rule_shortcut
+
+
+def test_topic_with_unknown_field_is_explained(tmp_path):
+    p = tmp_path / "config.toml"
+    text = f'data_dir = "{tmp_path / "d"}"\n[topics."x"]\nsynonyms = ["a"]\n'
+    p.write_text(text, encoding="utf-8")
+    with pytest.raises(config.ConfigError, match="synonyms"):
+        config.load(p)

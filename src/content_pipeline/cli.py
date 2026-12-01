@@ -30,13 +30,32 @@ def cmd_status(cfg: config_mod.Config, args: argparse.Namespace) -> int:
         print(f"{table}: {n}")
     for stage in STAGES:
         print(f"待做 {stage}: {len(db.pending(conn, stage))}")
+    todo = 0
+    for row in db.relevance_candidates(conn):
+        old = db.get_relevance(conn, row["platform"], row["video_id"], row["topic"])
+        if old is None or old["status"] != "done":
+            todo += 1
+    print(f"待判相关性（视频×主题）: {todo}")
     return 0
 
 
 def cmd_export(cfg: config_mod.Config, args: argparse.Namespace) -> int:
     conn = _open(cfg)
-    path, n = export.export(conn, cfg.export_dir, platform=args.platform, run_id=args.run)
-    print(f"导出{n}条视频：{path}")
+    topic = args.topic
+    if not topic and args.run is not None:
+        row = conn.execute("SELECT topic FROM runs WHERE run_id=?", (args.run,)).fetchone()
+        topic = row["topic"] if row else ""
+    out_dir = cfg.export_dir / export.safe_name(topic) if topic else cfg.export_dir
+    keep = "all" if args.all else ("relevant" if args.only_relevant else "default")
+    r = export.export(
+        conn, out_dir, platform=args.platform, run_id=args.run, topic=topic or None, keep=keep
+    )
+    print(f"导出{r.count}条视频：{r.csv_path}")
+    if topic:
+        print(
+            f"主题「{topic}」：滤掉{r.dropped}条，"
+            f"另有{r.unjudged}条还没判过相关性（照常导出）"
+        )
     return 0
 
 
@@ -143,6 +162,62 @@ def cmd_transcribe(cfg: config_mod.Config, args: argparse.Namespace) -> int:
     return 1 if s.failed or s.missing_audio else 0
 
 
+def cmd_relevance(cfg: config_mod.Config, args: argparse.Namespace) -> int:
+    from . import relevance, runner
+    from .relevance import llm
+
+    conn = _open(cfg)
+    if args.run is not None and not args.topic:
+        row = conn.execute("SELECT topic FROM runs WHERE run_id=?", (args.run,)).fetchone()
+        if row is None:
+            print(f"没有编号为{args.run}的采集任务", file=sys.stderr)
+            return 2
+        if not row["topic"]:
+            print(f"任务{args.run}不是按主题采的，请用--topic指定要按哪个主题筛", file=sys.stderr)
+            return 2
+    judge = None
+    if not args.dry_run:
+        try:
+            judge = llm.Judge(cfg.llm, sleep=runner.sleep)
+        except llm.Unavailable as e:
+            print(f"{e}\n这次只给规则能下结论的视频记结果。")
+    runner.reset_stop()
+    previous = install_stop_handlers()
+    try:
+        s = relevance.run(
+            conn, cfg, judge, topic=args.topic, run_id=args.run, platform=args.platform,
+            limit=args.limit, refresh=args.refresh, stale_only=args.stale,
+            allow_no_transcript=args.allow_no_transcript, dry_run=args.dry_run,
+        )
+    except llm.Unavailable as e:
+        print(f"大模型接口用不了，已停下：{e}", file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        print("\n已中断。判完的已经存好，再次运行会接着判。", file=sys.stderr)
+        return 130
+    finally:
+        restore_handlers(previous)
+    head = "试算（没有写库、没有调用大模型）：" if args.dry_run else ""
+    print(
+        f"\n{head}候选{s.candidates}条，规则判了{s.by_rule}条，大模型判了{s.by_llm}条"
+        f"（相关{s.relevant}、沾边{s.partial}、不相关{s.irrelevant}），"
+        f"以前判过{s.already_done}条，没判成{s.failed}条"
+    )
+    if s.need_llm:
+        print(f"有{s.need_llm}条需要大模型判")
+    if s.waiting_transcript:
+        print(
+            f"有{s.waiting_transcript}条还没有逐字稿，先跳过。"
+            "请先运行cpipe transcribe，或加--allow-no-transcript只凭标题和简介判"
+        )
+    if s.stale and not args.stale and not args.refresh:
+        print(f"有{s.stale}条旧结论的口径已经变了（改过主题说明，或后来有了逐字稿），可加--stale重判")
+    if s.stopped_reason:
+        print(f"提前停止：{s.stopped_reason}")
+        return 3
+    return 1 if s.failed else 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="cpipe", description="四平台视频内容采集管线")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -153,7 +228,24 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("export", help="导出表格和每条视频的Markdown")
     p.add_argument("--platform", choices=PLATFORMS)
     p.add_argument("--run", type=int, help="只导出某一次采集任务的视频")
+    p.add_argument("--topic", help="按主题导出：默认滤掉判为不相关的")
+    p.add_argument("--all", action="store_true", help="按主题导出时，不相关的也导出")
+    p.add_argument("--only-relevant", action="store_true",
+                   help="按主题导出时，沾边的也滤掉（还没判过的照常导出）")
     p.set_defaults(func=cmd_export)
+
+    p = sub.add_parser("relevance", help="判断视频是否真的属于它的主题")
+    p.add_argument("--run", type=int, help="只判某一次采集任务的视频")
+    p.add_argument("--topic", help="按这个主题判；和--run一起用时可对任意任务的视频按该主题筛")
+    p.add_argument("--platform", choices=PLATFORMS)
+    p.add_argument("--limit", type=_positive_int, help="这次最多判多少条")
+    p.add_argument("--refresh", action="store_true", help="判过的也重新判")
+    p.add_argument("--stale", action="store_true", help="只重判口径已经变了的旧结论")
+    p.add_argument("--allow-no-transcript", action="store_true",
+                   help="还没有逐字稿的也判（只凭标题、简介、标签）")
+    p.add_argument("--dry-run", action="store_true",
+                   help="只看规则能判多少、多少要交给大模型，不写库、不调用大模型")
+    p.set_defaults(func=cmd_relevance)
 
     p = sub.add_parser("collect", help="采集：信息、字幕、评论、音频")
     p.add_argument("platform", choices=PLATFORMS)
