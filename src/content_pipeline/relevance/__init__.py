@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 
 from .. import db, runner
 from ..config import Config
+from ..platforms import douyin
 from . import llm, rules
 from .rules import Topic
 
@@ -71,6 +72,8 @@ def _material(conn: sqlite3.Connection, platform: str, video_id: str) -> dict:
     except json.JSONDecodeError:
         raw = {}
     tags = raw.get("tags") or []
+    if not tags and platform == "douyin":
+        tags = douyin.tags_of(raw)
     return {
         "title": row["title"] or "",
         "creator": row["creator"],

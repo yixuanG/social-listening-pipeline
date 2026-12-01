@@ -1,0 +1,136 @@
+{
+ "aweme_id": "6961737553342991651",
+ "aweme_type": 0,
+ "desc": "#示例话题  这是一条示例文案",
+ "create_time": 1620905839,
+ "duration": 19782,
+ "media_type": 4,
+ "images": null,
+ "mix_info": null,
+ "text_extra": [
+  {
+   "caption_end": 0,
+   "caption_start": 0,
+   "end": 4,
+   "hashtag_id": "1",
+   "hashtag_name": "示例话题",
+   "is_commerce": false,
+   "start": 0,
+   "type": 1
+  }
+ ],
+ "statistics": {
+  "admire_count": 0,
+  "aweme_id": "6961737553342991651",
+  "collect_count": 3947,
+  "comment_count": 14291,
+  "digg_count": 323504,
+  "play_count": 0,
+  "recommend_count": 153,
+  "share_count": 10113
+ },
+ "status": {
+  "allow_friend_recommend": false,
+  "allow_friend_recommend_guide": true,
+  "allow_self_recommend_to_friend": true,
+  "allow_share": true,
+  "aweme_id": "6961737553342991651",
+  "enable_soft_delete": 0,
+  "in_reviewing": false,
+  "is_delete": false,
+  "is_prohibited": false,
+  "listen_video_status": 1,
+  "not_allow_soft_del_reason": "ab",
+  "part_see": 0,
+  "private_status": 0,
+  "review_result": {
+   "review_status": 0
+  }
+ },
+ "author": {
+  "uid": "100000000001",
+  "sec_uid": "MS4wLjABAAAAxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+  "nickname": "示例博主",
+  "unique_id": "example",
+  "follower_count": 11425298
+ },
+ "video": {
+  "duration": 19782,
+  "cdn_url_expired": 1796158731,
+  "audio": {},
+  "bit_rate_audio": null,
+  "play_addr": {
+   "url_list": [
+    "https://cdn1.example.invalid/video/play.mp4",
+    "https://cdn2.example.invalid/video/play.mp4"
+   ]
+  },
+  "bit_rate": [
+   {
+    "gear_name": "normal_1080_0",
+    "bit_rate": 2540397,
+    "is_h265": 0,
+    "format": "mp4",
+    "play_addr": {
+     "data_size": 6281768,
+     "url_list": [
+      "https://cdn1.example.invalid/video/normal_1080_0.mp4",
+      "https://cdn2.example.invalid/video/normal_1080_0.mp4"
+     ]
+    }
+   },
+   {
+    "gear_name": "normal_720_0",
+    "bit_rate": 1648469,
+    "is_h265": 0,
+    "format": "mp4",
+    "play_addr": {
+     "data_size": 4076253,
+     "url_list": [
+      "https://cdn1.example.invalid/video/normal_720_0.mp4",
+      "https://cdn2.example.invalid/video/normal_720_0.mp4"
+     ]
+    }
+   },
+   {
+    "gear_name": "normal_540_0",
+    "bit_rate": 1486823,
+    "is_h265": 0,
+    "format": "mp4",
+    "play_addr": {
+     "data_size": 3676544,
+     "url_list": [
+      "https://cdn1.example.invalid/video/normal_540_0.mp4",
+      "https://cdn2.example.invalid/video/normal_540_0.mp4"
+     ]
+    }
+   },
+   {
+    "gear_name": "lower_540_0",
+    "bit_rate": 1001570,
+    "is_h265": 0,
+    "format": "mp4",
+    "play_addr": {
+     "data_size": 2491030,
+     "url_list": [
+      "https://cdn1.example.invalid/video/lower_540_0.mp4",
+      "https://cdn2.example.invalid/video/lower_540_0.mp4"
+     ]
+    }
+   },
+   {
+    "gear_name": "comet_bvc1_r3_adapt_lowest_720_1",
+    "bit_rate": 959769,
+    "is_h265": 1,
+    "format": "mp4",
+    "play_addr": {
+     "data_size": 2367752,
+     "url_list": [
+      "https://cdn1.example.invalid/video/comet_bvc1_r3_adapt_lowest_720_1.mp4",
+      "https://cdn2.example.invalid/video/comet_bvc1_r3_adapt_lowest_720_1.mp4"
+     ]
+    }
+   }
+  ]
+ }
+}

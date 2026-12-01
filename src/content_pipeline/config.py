@@ -39,6 +39,12 @@ class LLM:
 
 
 @dataclass(frozen=True)
+class Douyin:
+    api_url: str = "http://127.0.0.1:5555"  # 本机TikTokDownloader的Web API地址
+    log_dir: str = ""  # TikTokDownloader的Volume/Log目录。填了才能分清风控、要登录、作品不可用
+
+
+@dataclass(frozen=True)
 class TopicConfig:
     description: str = ""
     include: tuple[str, ...] = ()
@@ -52,6 +58,7 @@ class Config:
     limits: Limits = field(default_factory=Limits)
     transcribe: Transcribe = field(default_factory=Transcribe)
     llm: LLM = field(default_factory=LLM)
+    douyin: Douyin = field(default_factory=Douyin)
     topics: dict[str, TopicConfig] = field(default_factory=dict)
 
     @property
@@ -101,6 +108,7 @@ def load(path: Path | None = None) -> Config:
         limits=_section(Limits, raw, "limits", path),
         transcribe=_section(Transcribe, raw, "transcribe", path),
         llm=_section(LLM, raw, "llm", path),
+        douyin=_section(Douyin, raw, "douyin", path),
         topics=_topics(raw, path),
     )
 

@@ -32,6 +32,12 @@ request_interval = 0.5   # 两次请求之间至少隔多久（秒）
 # strict：算不相关（适合结果直接自动往下游送、没人复核的情况）。
 recall_bias = "high"
 
+[douyin]
+# 抖音要靠本机另外启动的TikTokDownloader取数据，安装和启动见docs/抖音.md。
+api_url = "http://127.0.0.1:5555"
+# TikTokDownloader目录下的Volume/Log。强烈建议填：不填就分不清「被风控」「要登录」「作品已删除」。
+log_dir = ""
+
 # 可选：给某个主题补充说明。不写也能跑，写了判得更准，也能让更多视频不经大模型就有结论。
 # [topics."考研数学"]
 # description = "硕士研究生入学考试数学一、二、三的复习规划、知识点讲解、真题解析"

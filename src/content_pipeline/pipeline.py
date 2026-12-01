@@ -16,7 +16,7 @@ from typing import Protocol
 
 from . import db, media, runner
 from .config import Config
-from .errors import ItemUnavailable, LoginRequired, RiskControl
+from .errors import ItemUnavailable, LoginRequired, RiskControl, ToolMissing
 from .models import Comment, Creator, Transcript, Video
 from .throttle import Throttle
 
@@ -97,7 +97,7 @@ def collect(
             throttle.wait()
             action()
             runner.check_stop()  # 这一步如果是被停止请求打断的，不算它做完
-        except (RiskControl, LoginRequired):
+        except (RiskControl, LoginRequired, ToolMissing):
             raise  # 不是这条视频的问题，不给它记任何状态
         except ItemUnavailable as e:
             conn.rollback()  # 这一步写到一半的内容先丢掉，免得下面记状态时一起提交
@@ -248,7 +248,7 @@ def collect(
 
     except RiskControl as e:
         s.stopped_reason = f"{e}。已停下，没有重试。过一段时间再运行，会从断点继续。"
-    except LoginRequired as e:
+    except (LoginRequired, ToolMissing) as e:
         s.stopped_reason = str(e)
     except TooManyFailures as e:
         s.stopped_reason = str(e)
