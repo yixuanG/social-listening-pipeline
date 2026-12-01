@@ -4,6 +4,7 @@
 
 ```bash
 uv sync
+git config core.hooksPath scripts/hooks   # 拦住误推main
 uv run pytest                          # 不需要任何账号，也不发网络请求
 uv run ruff check .
 uv run python scripts/check_no_data.py
@@ -18,7 +19,7 @@ uv run python scripts/check_no_data.py
 3. 提合并请求，按模板填写。
 4. 自动检查全部通过，并且至少一位其他人同意后，压成一条记录合并。
 
-`main`不接受直接推送，包括仓库所有者。
+`main`不接受直接推送，包括仓库所有者。仓库私有期间GitHub不提供强制保护，靠上面那条`git config`启用的本机拦截和大家自觉；公开或升级后改为GitHub强制。
 
 ## 三条硬规则
 
