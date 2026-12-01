@@ -201,7 +201,7 @@ def normalize_comments(video_id: str, items: list[dict[str, Any]]) -> list[Comme
     return out
 
 
-def card_refs(cards: list[dict[str, Any]], source: str) -> list[tuple[str, str]]:
+def card_refs(cards: list[dict[str, Any]]) -> list[tuple[str, str]]:
     """列表或搜索结果里的卡片 → [(笔记编号, 访问凭证)]，只留视频笔记。
 
     卡片也有两种形状：页面里的{id, xsecToken, noteCard:{type}}，

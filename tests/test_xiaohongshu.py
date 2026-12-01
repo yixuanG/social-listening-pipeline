@@ -122,7 +122,7 @@ def test_cards_of_both_shapes_keep_only_video_notes():
         {"id": "", "xsecToken": "T", "noteCard": {"type": "video"}},  # 没登录时编号是空的
         {"id": a, "noteCard": {"type": "video"}}, "乱的",
     ]
-    assert xhs.card_refs(cards, "pc_user") == [(a, "T1"), (b, "T2")]
+    assert xhs.card_refs(cards) == [(a, "T1"), (b, "T2")]
 
 
 # ---------- 假的浏览器页面 ----------
@@ -147,7 +147,7 @@ class FakePage:
             if part in url:
                 self.now.update(copy.deepcopy(site))
         home = url.endswith("/explore") and "url" not in self.sites.get("/explore", {})
-        if home and not self.now["state"]:
+        if home and not self.now["state"] and not self.now.get("bare"):
             self.now["api"] = [{"url": "x/api/sns/web/v2/user/me", "status": 200,
                                 "json": {"data": {"guest": self.guest}}}]
         self._queue = list(self.now["api"])
@@ -168,7 +168,7 @@ class FakePage:
         if "s.search" in expression:
             return state.get("search")
         if "userInfo" in expression:
-            return {"guest": self.guest}
+            return None if self.now.get("bare") else {"guest": self.guest}
         raise AssertionError(expression)
 
     def responses(self, part):
@@ -178,7 +178,8 @@ class FakePage:
 
     def scroll(self, selector="", pixels=1600):
         self.scrolls.append(selector)
-        if self.now["on_scroll"]:
+        # 一轮里两种版式的评论区各滚一下，只有头一个真的能滚出东西
+        if selector != ".comments-container" and self.now["on_scroll"]:
             self._queue += self.now["on_scroll"].pop(0)
 
 
@@ -230,8 +231,8 @@ def test_listing_and_search_refuse_without_login_before_touching_those_pages():
     ({"url": "https://www.xiaohongshu.com/website-login/captcha?redirectPath=x"}, RiskControl),
     ({"url": "https://www.xiaohongshu.com/website-login?redirectPath=/website-login/captcha"},
      LoginRequired),
-    ({"text": "请通过验证后继续访问"}, RiskControl),
-    ({"text": "访问频繁，请稍后再试"}, RiskControl),
+    ({"text": "请通过验证后继续访问", "bare": True}, RiskControl),  # 该有的数据一样都没有
+    ({"text": "访问频繁，请稍后再试", "bare": True}, RiskControl),
 ])
 def test_verification_and_login_pages_stop_everything(site, kind):
     c, page = make()
@@ -250,7 +251,47 @@ def test_verification_and_login_pages_stop_everything(site, kind):
 def test_blocked_api_replies_are_recognised(response, kind):
     with pytest.raises(kind):
         check_api([{"status": 200, "json": {"code": 0}}, response])
-    check_api([{"status": 200, "json": {"code": 0}}, {"status": 200, "json": None}])
+
+
+@pytest.mark.parametrize("response, word", [
+    ({"status": 500, "json": {}}, "状态500"),
+    ({"status": 0, "json": None}, "状态0"),  # 请求没发成
+    ({"status": 200, "json": None}, "读不出来"),
+    ({"status": 200, "json": {"success": False, "code": 300014, "msg": "别的错"}}, "300014"),
+])
+def test_failed_api_replies_are_errors_not_empty_results(response, word):
+    with pytest.raises(CollectError, match=word):
+        check_api([response])
+    with pytest.raises(LoginRequired):
+        check_api([{"status": 401, "json": None}])
+    check_api([{"status": 200, "json": {"code": 0, "success": True, "data": {}}}])
+
+
+def test_guest_being_told_to_log_in_by_one_api_is_not_a_failure():
+    """实测：没登录时打开公开笔记，评论接口有时回「无登录信息」（-101），笔记本身照样能读。"""
+    no_login = {"url": "x/api/sns/web/v2/comment/page", "status": 200,
+                "json": {"code": -101, "success": False, "msg": "无登录信息，或登录信息为空"}}
+    assert check_api([no_login], logged_in=False) == []
+    with pytest.raises(LoginRequired):
+        check_api([no_login], logged_in=True)  # 登录着却被这么说：登录失效了
+    c, page = make(guest=True)
+    page.sites[f"/explore/{VID}"] = note_site(api=[no_login])
+    video = c.fetch(VID).video
+    assert len(c.comments(video, 50)) == 3  # 页面自带的那几条还在
+
+
+def test_ordinary_words_in_a_note_are_not_mistaken_for_verification():
+    """正文、评论里写「滑块」「安全验证」「访问频繁」是常事，数据正常时不能因此停批。"""
+    words = "教你做拖动滑块组件，顺便讲讲安全验证和访问频繁怎么处理，请通过验证"
+    c, page = make()
+    page.sites["/explore"] = {"text": words}
+    page.sites[f"/explore/{VID}"] = note_site(
+        text=words, on_scroll=[more_comments(0, 5, True), more_comments(5, 5, False)])
+    video = c.fetch(VID).video
+    assert len(c.comments(video, 50)) == 13
+    page.sites[f"/user/profile/{UID}"] = {"text": words, "state": {"user": {"page": {}, "notes": [[
+        {"id": "a" * 24, "xsecToken": "T", "noteCard": {"type": "video"}}]]}}}
+    assert len(c.refs_for_creator(UID)) == 1
 
 
 # ---------- 单条笔记 ----------
@@ -329,7 +370,7 @@ def test_comments_reuse_the_open_page_and_scroll_its_comment_area_for_more():
     got = c.comments(video, 40)
     assert len(got) == 40 and got[0].text == "示例评论1"  # 页面自带的3条在最前
     assert len(page.opened) == opened  # 没有重新打开页面
-    assert page.scrolls == [".note-scroller"] * 2  # 够了就不再滚
+    assert page.scrolls == [".note-scroller", ".comments-container"] * 2  # 够了就不再滚
     assert c.throttle.waits >= 3
 
 
@@ -340,7 +381,7 @@ def test_comments_stop_when_there_are_no_more_or_scrolling_brings_nothing():
     c, page = make()
     page.sites[f"/explore/{VID}"] = note_site()  # 说还有，但滚不出来（没登录时就是这样）
     assert len(c.comments(c.fetch(VID).video, 50)) == 3
-    assert len(page.scrolls) == 3
+    assert len(page.scrolls) == 3 * 2  # 试3次，每次两种版式的评论区都滚一下
 
 
 def test_comments_after_a_restart_reopen_the_note_with_the_saved_token():
@@ -417,6 +458,69 @@ def test_search_scrolls_until_enough_videos_and_trims():
     refs = c.refs_for_topic("考研 数学", 3)
     assert len(refs) == 3 and len(page.scrolls) == 1
     assert "keyword=%E8%80%83%E7%A0%94%20%E6%95%B0%E5%AD%A6" in page.opened[-1]
+
+
+@pytest.mark.parametrize("second, kind", [
+    ([api("/v1/user_posted", None, status=500)], CollectError),
+    ([api("/v1/user_posted", None, status=401)], LoginRequired),
+    ([api("/v1/user_posted", {"notes": []}, code=300014)], CollectError),
+    ([], CollectError),  # 平台说过还有更多，却再也滚不出来
+])
+def test_listing_that_breaks_off_midway_is_an_error_not_a_short_list(second, kind):
+    c, page = make()
+    page.sites[f"/user/profile/{UID}"] = {
+        "state": {"user": {"page": {}, "notes": [[]]}},
+        "on_scroll": [[api("/v1/user_posted", {"notes": cards(["a" * 24]), "has_more": True})],
+                      second],
+    }
+    with pytest.raises(kind):
+        c.refs_for_creator(UID)
+
+
+def test_verification_page_appearing_while_scrolling_stops_everything():
+    c, page = make()
+    page.sites[f"/user/profile/{UID}"] = {
+        "state": {"user": {"page": {}, "notes": [[]]}},
+        "on_scroll": [[api("/v1/user_posted", {"notes": cards(["a" * 24]), "has_more": True})]],
+    }
+    real = page.scroll
+
+    def scroll_then_bounce(selector="", pixels=1600):
+        real(selector, pixels)
+        if len(page.scrolls) == 2:
+            page.now["url"] = "https://www.xiaohongshu.com/website-login/captcha?x=1"
+
+    page.scroll = scroll_then_bounce
+    with pytest.raises(RiskControl):
+        c.refs_for_creator(UID)
+
+
+def test_few_notes_all_on_the_first_screen_is_a_complete_list():
+    c, page = make()
+    page.sites[f"/user/profile/{UID}"] = {"state": {"user": {"page": {}, "notes": [[
+        {"id": "a" * 24, "xsecToken": "T", "noteCard": {"type": "video"}}]]}}}
+    assert len(c.refs_for_creator(UID)) == 1  # 平台从没说还有更多：滚不出新的就是到底了
+
+
+def test_search_with_few_results_does_not_scroll_for_nothing():
+    c, page = make()
+    page.sites["/search_result"] = {"api": [api("/v1/search/notes", {"items": [
+        {"id": "a" * 24, "model_type": "note", "xsec_token": "T", "note_card": {"type": "video"}}],
+        "has_more": False})]}
+    assert len(c.refs_for_topic("冷门词", 50)) == 1 and page.scrolls == []
+
+
+def test_blocked_comment_reply_on_opening_a_note_stops_everything():
+    c, page = make()
+    page.sites[f"/explore/{VID}"] = note_site(api=[api("/v2/comment/page", None, status=461)])
+    with pytest.raises(RiskControl):
+        c.fetch(VID)
+
+
+def test_token_the_page_itself_carries_is_kept_when_the_link_had_none():
+    c, page = make()
+    page.sites[f"/explore/{VID}"] = note_site()
+    assert c.fetch(VID).video.raw["_xsec_token"] == "TOKEN_NOTE"
 
 
 def test_listing_cut_short_by_risk_control_is_not_taken_as_complete():
@@ -540,3 +644,68 @@ def test_whole_run_through_the_pipeline(conn, tmp_path, monkeypatch, files):
     assert relevance._material(conn, "xiaohongshu", a)["tags"] == ["示例话题", "另一个话题"]
     assert "正文第一行" in relevance._material(conn, "xiaohongshu", a)["description"]
     assert db.counts(conn)["comments"] == 3
+
+
+# ---------- 命令行：怎么退出都要把浏览器关掉 ----------
+
+class FakeBrowser:
+    def __init__(self, page):
+        self.page = page
+        self.closed = 0
+
+    def close(self):
+        self.closed += 1
+
+
+@pytest.fixture
+def cli_env(tmp_path, monkeypatch):
+    from content_pipeline import browser
+
+    config = tmp_path / "config.toml"
+    config.write_text(f'data_dir = "{tmp_path / "data"}"\n[limits]\ndelay_min_seconds = 0\n'
+                      "delay_max_seconds = 0\n", encoding="utf-8")
+    monkeypatch.setenv("CONTENT_PIPELINE_CONFIG", str(config))
+    page = FakePage()
+    opened = FakeBrowser(page)
+    monkeypatch.setattr(browser, "find_browser", lambda path="": "浏览器")
+    monkeypatch.setattr(browser, "launch", lambda *a, **kw: opened)
+    return page, opened
+
+
+@pytest.mark.parametrize("site, code", [
+    ({"text": "你访问的笔记不存在"}, 0),  # 正常跑完（这条被跳过）
+    ({"url": "https://www.xiaohongshu.com/website-login/captcha"}, 3),  # 被要求验证，提前停
+])
+def test_collect_closes_the_browser_however_it_ends(cli_env, site, code, capsys):
+    from content_pipeline import cli
+
+    page, opened = cli_env
+    page.sites[f"/explore/{VID}"] = site
+    assert cli.main(["collect", "xiaohongshu", "--video", VID]) == code
+    assert opened.closed == 1
+
+
+def test_collect_reports_a_closed_window_without_a_traceback(cli_env, capsys):
+    from content_pipeline import browser, cli
+
+    page, opened = cli_env
+
+    def gone(url):
+        raise browser.BrowserError("和浏览器的连接断了（窗口被关掉了？）")
+
+    page.goto = gone
+    assert cli.main(["collect", "xiaohongshu", "--creator", UID]) == 1
+    assert "窗口被关掉" in capsys.readouterr().err and opened.closed == 1
+
+
+def test_login_says_whether_it_worked_and_closes_the_window(cli_env, monkeypatch, capsys):
+    from content_pipeline import cli
+
+    page, opened = cli_env
+    monkeypatch.setattr("builtins.input", lambda: "")
+    page.guest = True
+    assert cli.main(["login", "xiaohongshu"]) == 1
+    page.guest = False
+    assert cli.main(["login", "xiaohongshu"]) == 0
+    out = capsys.readouterr().out
+    assert "还没有登录上" in out and "已登录" in out and opened.closed == 2

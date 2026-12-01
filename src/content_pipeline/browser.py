@@ -33,6 +33,7 @@ CANDIDATES = (
 )
 ON_PATH = ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "chrome")
 POLL = 0.2
+STOP_PATIENCE = (10, 5)  # 请它退出后等几秒；不退就强制结束，再等几秒
 
 
 class BrowserError(Exception):
@@ -97,7 +98,10 @@ class WebSocket:
         # 客户端发出的内容按协议要和一个随机数异或。用大整数一次算完，比逐字节快得多
         key = (mask * (n // 4 + 1))[:n]
         masked = (int.from_bytes(payload, "big") ^ int.from_bytes(key, "big")).to_bytes(n, "big")
-        self.sock.sendall(head + mask + masked)
+        try:
+            self.sock.sendall(head + mask + masked)
+        except OSError as e:
+            raise BrowserError(f"和浏览器的连接断了（窗口被关掉了？）：{e}") from e
 
     def _frame(self) -> tuple[bool, int, bytes] | None:
         """缓冲区里有一个完整的帧就取出来；不够就返回None，已收到的部分留着。"""
@@ -133,6 +137,8 @@ class WebSocket:
                     chunk = self.sock.recv(65536)
                 except TimeoutError:
                     return None
+                except OSError as e:
+                    raise BrowserError(f"和浏览器的连接断了（窗口被关掉了？）：{e}") from e
                 if not chunk:
                     raise BrowserError("和浏览器的连接断了（窗口被关掉了？）")
                 self._buf += chunk
@@ -219,6 +225,10 @@ class Page:
 
     def goto(self, url: str, timeout: float = 45, settle: float = 2.0) -> str:
         """打开一个地址，等页面加载完再多等一小会儿（让它自己的接口请求发完）。返回最终地址。"""
+        # 先把已经到了、还没读的旧消息读完再清记录：不然上一个页面迟到的「加载完成」
+        # 会被当成这次的，页面还没加载完就往下走
+        while (raw := self.ws.recv(0.01)) is not None:
+            self._on_event(json.loads(raw))
         self._loaded = False
         self._requests.clear()
         self._finished.clear()
@@ -301,6 +311,23 @@ class Page:
 
 # ---------- 启动和关闭 ----------
 
+def _stop(proc: subprocess.Popen, ws: WebSocket | None = None) -> None:
+    """关掉浏览器，连同它启动的子进程，确认它真的退出了（不然资料目录会一直被占着）。"""
+    if ws is not None:
+        ws.close()
+    for sig, patience in zip((signal.SIGTERM, signal.SIGKILL), STOP_PATIENCE, strict=True):
+        if proc.poll() is not None:
+            return
+        try:
+            os.killpg(proc.pid, sig)
+        except (ProcessLookupError, PermissionError):
+            pass
+        try:
+            proc.wait(timeout=patience)
+        except subprocess.TimeoutExpired:
+            continue
+
+
 class Browser:
     def __init__(self, proc: subprocess.Popen, port: int, page: Page) -> None:
         self.proc = proc
@@ -308,19 +335,7 @@ class Browser:
         self.page = page
 
     def close(self) -> None:
-        self.page.ws.close()
-        if self.proc.poll() is None:
-            try:
-                os.killpg(self.proc.pid, signal.SIGTERM)
-            except (ProcessLookupError, PermissionError):
-                pass
-            try:
-                self.proc.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                try:
-                    os.killpg(self.proc.pid, signal.SIGKILL)
-                except (ProcessLookupError, PermissionError):
-                    pass
+        _stop(self.proc, self.page.ws)
 
     def __enter__(self) -> Browser:
         return self
@@ -361,6 +376,7 @@ def launch(
         [*args, "about:blank"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         start_new_session=True,
     )
+    ws: WebSocket | None = None
     try:
         deadline = time.monotonic() + timeout
         started = time.monotonic()
@@ -385,12 +401,10 @@ def launch(
                 target = None
             if target is None:
                 time.sleep(POLL)
-        page = Page(WebSocket(target["webSocketDebuggerUrl"]), track)
+        ws = WebSocket(target["webSocketDebuggerUrl"])
+        page = Page(ws, track)
         page.call("Page.bringToFront")
         return Browser(proc, port, page)
     except BaseException:
-        try:
-            os.killpg(proc.pid, signal.SIGTERM)
-        except (ProcessLookupError, PermissionError):
-            pass
+        _stop(proc, ws)
         raise

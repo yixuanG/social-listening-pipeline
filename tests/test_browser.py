@@ -181,3 +181,74 @@ def test_real_browser_reads_state_and_the_pages_own_api_replies(site, tmp_path):
         assert [r["status"] for r in more] == [461]
         assert page.evaluate("navigator.webdriver") is False  # 网页看不出是程序在操作
     assert (tmp_path / "profile").stat().st_mode & 0o777 == 0o700
+
+
+def reply(n: int, result=None) -> bytes:
+    return frame(json.dumps({"id": n, "result": result or {}}).encode())
+
+
+def event(method: str, **params) -> bytes:
+    return frame(json.dumps({"method": method, "params": params}).encode())
+
+
+def test_events_arriving_while_waiting_for_a_reply_are_kept():
+    peer = Peer([
+        reply(1), reply(2),  # 打开页面对象时的两次设置
+        event("Network.requestWillBeSent", requestId="r1",
+              request={"url": "http://x/api/a", "method": "GET"}),
+        event("Network.responseReceived", requestId="r1", response={"status": 200}),
+        event("Network.loadingFinished", requestId="r1"),
+        reply(3, {"result": {"value": "ok"}}),
+        b"WAIT",
+        reply(4, {"body": '{"n": 1}'}),
+    ])
+    page = browser.Page(browser.WebSocket(peer.url))
+    assert page.evaluate("1") == "ok"  # 这次等回应的时候，上面三条事件先到
+    threading.Timer(0.3, peer.go.set).start()
+    assert page.responses("/api/a", settle=0.05) == [
+        {"url": "http://x/api/a", "status": 200, "json": {"n": 1}}]
+
+
+def test_closed_window_is_reported_plainly_not_as_a_raw_socket_error():
+    peer = Peer([reply(1), reply(2)])
+    page = browser.Page(browser.WebSocket(peer.url))
+    page.ws.sock.close()  # 相当于窗口被关掉、连接没了
+    with pytest.raises(browser.BrowserError, match="连接断了"):
+        page.evaluate("1")
+
+
+@pytest.mark.skipif(_binary() is None, reason="没有可用的浏览器，或在自动检查环境里")
+def test_real_browser_second_page_does_not_inherit_the_first_ones_replies(site, tmp_path):
+    with browser.launch(_binary(), tmp_path / "profile", headless=True) as b:
+        page = b.page
+        page.goto(site + "/page", settle=0.5)
+        page.goto(site + "/page?second", settle=0.5)
+        got = page.responses("/api/first")
+        assert len(got) == 1  # 只有第二个页面自己发的那一次，第一个页面的没混进来
+        # 页面内嵌数据外面包的那一层（两种写法）都剥得掉
+        page.evaluate("window.__INITIAL_STATE__ = {user: {userInfo: {value: {guest: true}},"
+                      " notes: {_value: [[1]]}}}")
+        from content_pipeline.platforms.xiaohongshu.collector import _STATE
+        assert page.eval_json(_STATE.format(expr="un(s.user.userInfo)")) == {"guest": True}
+        assert page.eval_json(_STATE.format(expr="un(s.user.notes)")) == [[1]]
+
+
+def test_failed_launch_leaves_no_browser_process_behind(tmp_path, monkeypatch):
+    import subprocess
+    import sys
+
+    started = []
+    real_popen = subprocess.Popen
+
+    def popen(args, **kw):
+        # 一个不理会「请退出」的假浏览器：只有强制结束才停
+        code = "import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"
+        proc = real_popen([sys.executable, "-c", code], **kw)
+        started.append(proc)
+        return proc
+
+    monkeypatch.setattr(browser.subprocess, "Popen", popen)
+    monkeypatch.setattr(browser, "STOP_PATIENCE", (0.5, 3))
+    with pytest.raises(browser.BrowserError, match="还没启动好"):
+        browser.launch("假浏览器", tmp_path / "p", timeout=1.5)
+    assert started and started[0].poll() is not None  # 已经确实退出，不会占着资料目录

@@ -37,14 +37,15 @@ from . import (
 HOW_TO_LOGIN = "请运行 cpipe login xiaohongshu，在打开的窗口里用小号登录。"
 RISK_STATUS = {403, 429, 461, 471}
 RISK_CODES = {300011, 300012, 300013, 300015}  # 账号异常、网络异常、访问频繁、环境异常
-LOGIN_CODES = {-100}
+LOGIN_CODES = {-100}  # 登录已过期
+NEED_LOGIN_CODES = {-101}  # 无登录信息：这一项要登录才给
 RISK_TEXT = ("请通过验证", "访问频繁", "安全验证", "滑块", "操作频繁")
 GONE_TEXT = ("笔记不存在", "已被删除", "已删除", "内容不存在", "违规", "仅作者可见", "私密笔记")
 NO_ACCESS_TEXT = ("暂时无法浏览",)
 MAX_SCROLLS = 300
 IDLE_SCROLLS = 3
 EXPIRY_MARGIN = 120
-COMMENT_BOX = ".note-scroller"
+COMMENT_BOXES = (".note-scroller", ".comments-container")  # 不同版式下评论区在哪一层
 
 # 页面内嵌的数据包在一层代理里，有的字段还多包一层；un()把那一层剥掉
 _STATE = "(() => {{ const s = window.__INITIAL_STATE__ || {{}};" \
@@ -65,14 +66,30 @@ class PageLike(Protocol):
     def scroll(self, selector: str = "", pixels: int = 1600) -> None: ...
 
 
-def check_api(responses: list[dict[str, Any]]) -> None:
-    """页面自己发的接口请求里有没有被拦的迹象。"""
+def check_api(responses: list[dict[str, Any]], logged_in: bool = True) -> list[dict[str, Any]]:
+    """页面自己发的接口请求有没有被拦、有没有失败。有就抛出，不让调用方把缺了的当成没有。
+
+    返回可以放心用的那些响应。没登录时，有的接口会回「无登录信息」（实测代码-101）：
+    这不是出错，只是这一项游客看不到，把它滤掉；已登录时收到它说明登录失效了。
+    """
+    usable = []
     for r in responses:
-        code = (r.get("json") or {}).get("code")
-        if r.get("status") in RISK_STATUS or code in RISK_CODES:
-            raise RiskControl(f"小红书风控：接口返回{r.get('status')}，代码{code}")
-        if code in LOGIN_CODES:
+        status, body = r.get("status"), r.get("json")
+        code = body.get("code") if isinstance(body, dict) else None
+        if status in RISK_STATUS or code in RISK_CODES:
+            raise RiskControl(f"小红书风控：接口返回{status}，代码{code}")
+        if code in NEED_LOGIN_CODES and not logged_in:
+            continue
+        if status == 401 or code in LOGIN_CODES or code in NEED_LOGIN_CODES:
             raise LoginRequired(f"小红书登录已过期。{HOW_TO_LOGIN}")
+        if not isinstance(status, int) or status == 0 or status >= 400:
+            raise CollectError(f"小红书接口请求失败（状态{status}）")
+        if not isinstance(body, dict):
+            raise CollectError("小红书接口的回应读不出来")
+        if body.get("success") is False or code not in (None, 0):
+            raise CollectError(f"小红书接口报错：代码{code} {str(body.get('msg') or '')[:60]}")
+        usable.append(r)
+    return usable
 
 
 class XiaohongshuCollector:
@@ -94,16 +111,23 @@ class XiaohongshuCollector:
         return self.page.eval_json(_STATE.format(expr=expr))
 
     def _check_page(self) -> None:
-        """现在这个页面是不是验证页、登录页。"""
+        """现在这个页面是不是验证页、登录页。只看地址，不看页面上的字。"""
         path = urlparse(self.page.url()).path
         if path.startswith("/website-login/captcha"):
             raise RiskControl("小红书要求验证（验证码页）。在浏览器窗口里过完验证，过一阵再运行")
         if path.startswith("/website-login"):
             raise LoginRequired(f"小红书要求登录。{HOW_TO_LOGIN}")
+
+    def _check_blocked_text(self) -> str:
+        """该有的数据没拿到时才调：看页面上是不是写着被拦了。返回页面文字供调用方接着判断。
+
+        数据正常时不能查这些词：笔记正文、评论里出现「滑块」「安全验证」是常事。
+        """
         text = self.page.text()
         for word in RISK_TEXT:
             if word in text:
                 raise RiskControl(f"小红书风控：页面提示「{word}」")
+        return text
 
     def _go(self, url: str) -> str:
         final = self.page.goto(url)
@@ -119,15 +143,17 @@ class XiaohongshuCollector:
         final = self._go(f"{HOME}/explore")
         u = urlparse(final)
         self.origin = f"{u.scheme}://{u.netloc}"
-        me = self.page.responses("/user/me")
-        check_api(me)
+        me = check_api(self.page.responses("/user/me"), logged_in=False)  # 这时还不知道登录没有
         guest = None
         for r in me:
             data = (r.get("json") or {}).get("data") or {}
             if "guest" in data:
                 guest = bool(data["guest"])
         if guest is None:
-            info = self._state("un(s.user && s.user.userInfo)") or {}
+            info = self._state("un(s.user && s.user.userInfo)")
+            if not isinstance(info, dict):
+                self._check_blocked_text()
+                info = {}
             guest = bool(info.get("guest", True))
         self.logged_in = not guest
         self.throttle.wait()
@@ -144,27 +170,41 @@ class XiaohongshuCollector:
             url += f"?xsec_token={quote(token, safe='')}&xsec_source={source or 'pc_feed'}"
         return url
 
-    def _scroll_for(self, part: str, selector: str, take, enough) -> None:
-        """一边往下滚一边收页面发出的接口响应，直到没有更多、够了，或连着几次滚不出新的。"""
+    def _scroll_for(self, part: str, selectors: tuple[str, ...], take, enough,
+                    must_finish: bool, strict: bool | None = None) -> None:
+        """一边往下滚一边收页面发出的接口响应，直到平台说没有更多了，或已经够了。
+
+        must_finish：平台明确说过还有更多、却连着几次滚不出新的时，算不算失败。
+        拉博主全部笔记时算（不能把半份列表当全部）；评论不算（没登录时本来就滚不出更多）。
+        平台从没说过「还有更多」时（比如笔记很少、第一屏就全了），滚不出新的就是到底了；
+        strict给了的话，滚的过程中平台一旦说了还有更多，must_finish就改成strict。
+        """
         idle = 0
         for _ in range(MAX_SCROLLS):
-            if enough() or idle >= IDLE_SCROLLS:
+            if enough():
+                return
+            if idle >= IDLE_SCROLLS:
+                if must_finish:
+                    self._check_blocked_text()
+                    raise CollectError("平台说还有更多，但往下滚不出来，列表没有取全")
                 return
             self.throttle.wait()
-            self.page.scroll(selector)
+            for selector in selectors:
+                self.page.scroll(selector)
             got = self.page.responses(part)
             self.throttle.mark()
-            check_api(got)
             self._check_page()
-            more = True
+            got = check_api(got, self.logged_in)
             for r in got:
-                data = (r.get("json") or {}).get("data") or {}
+                data = r["json"].get("data") or {}
                 take(data)
                 if data.get("has_more") is False:
-                    more = False
+                    return
+                if data.get("has_more") is True and strict is not None:
+                    must_finish = strict
             idle = 0 if got else idle + 1
-            if not more:
-                return
+        if must_finish:
+            raise CollectError(f"滚了{MAX_SCROLLS}次还没到底，列表没有取全")
 
     # ---- 找出要采哪些视频 ----
 
@@ -186,17 +226,32 @@ class XiaohongshuCollector:
             self._creators[user_id] = state["page"]
         first = state.get("notes") or []
         cards = list(first[0] if first and isinstance(first[0], list) else first)
-        first_api = self.page.responses("/user_posted")
-        check_api(first_api)
-        more = True
-        for r in first_api:
-            data = (r.get("json") or {}).get("data") or {}
-            cards += data.get("notes") or []
-            more = more and data.get("has_more") is not False
+        more, told = self._take_first(
+            "/user_posted", lambda d: cards.extend(d.get("notes") or []))
+        if not cards and not isinstance(state.get("page"), dict):
+            self._check_blocked_text()
+            raise CollectError("博主主页上没有读到数据")
         if more:
-            self._scroll_for("/user_posted", "", lambda d: cards.extend(d.get("notes") or []),
-                             lambda: False)
-        return self._remember(card_refs(cards, "pc_user"), "pc_user")
+            self._scroll_for("/user_posted", ("",),
+                             lambda d: cards.extend(d.get("notes") or []),
+                             lambda: False, must_finish=told, strict=True)
+        return self._remember(card_refs(cards), "pc_user")
+
+    def _take_first(self, part: str, take) -> tuple[bool, bool]:
+        """页面刚打开时自己发的那一批接口响应。
+
+        返回（可能还有更多，平台明确说了还有更多）。一个响应都没有时是（True, False）。
+        """
+        got = check_api(self.page.responses(part), self.logged_in)
+        more, told = True, False
+        for r in got:
+            data = r["json"].get("data") or {}
+            take(data)
+            if data.get("has_more") is False:
+                more, told = False, False
+            elif data.get("has_more") is True:
+                told = more
+        return more, told
 
     def refs_for_topic(self, topic: str, limit: int) -> list[str]:
         """按关键词搜，只留视频笔记，取前limit条。
@@ -206,15 +261,17 @@ class XiaohongshuCollector:
         self._need_login("按关键词搜索")
         self._go(f"{self.origin}/search_result?keyword={quote(topic)}&source=web_explore_feed")
         cards = list(self._state("un(s.search && s.search.feeds)") or [])
-        first_api = self.page.responses("/search/notes")
-        check_api(first_api)
-        for r in first_api:
-            cards += ((r.get("json") or {}).get("data") or {}).get("items") or []
-        self._scroll_for(
-            "/search/notes", "", lambda d: cards.extend(d.get("items") or []),
-            lambda: len(card_refs(cards, "pc_search")) >= limit,
-        )
-        return self._remember(card_refs(cards, "pc_search"), "pc_search")[:limit]
+        more, _ = self._take_first(
+            "/search/notes", lambda d: cards.extend(d.get("items") or []))
+        if not cards:
+            self._check_blocked_text()
+        if more:
+            # 搜索不要求取到底：要的只是前limit条，滚不出更多就用已有的
+            self._scroll_for(
+                "/search/notes", ("",), lambda d: cards.extend(d.get("items") or []),
+                lambda: len(card_refs(cards)) >= limit, must_finish=False,
+            )
+        return self._remember(card_refs(cards), "pc_search")[:limit]
 
     def _remember(self, refs: list[tuple[str, str]], source: str) -> list[str]:
         urls = []
@@ -248,11 +305,10 @@ class XiaohongshuCollector:
         entry = self._state(
             f"((s.note && s.note.noteDetailMap) || {{}})[{video_id!r}] || null"
         )
-        api = self.page.responses("/comment/page")
-        check_api(api)
+        api = check_api(self.page.responses("/comment/page"), self.logged_in)
         note = (entry or {}).get("note") or {}
         if not get(note, "noteId", "note_id"):
-            text = self.page.text()
+            text = self._check_blocked_text()
             if any(w in text for w in GONE_TEXT):
                 raise ItemUnavailable("笔记已删除或不公开")
             blocked = urlparse(final).path.startswith("/404") or any(
@@ -266,12 +322,13 @@ class XiaohongshuCollector:
             if blocked:
                 raise ItemUnavailable("笔记打不开（已删除、不公开，或访问凭证过期）")
             raise CollectError("页面里没有找到这条笔记的数据")
+        token = token or str(get(note, "xsecToken", "xsec_token") or "")  # 页面自己带的也行
         note["_xsec_token"], note["_xsec_source"] = token, source
         comments = (entry or {}).get("comments") or {}
         items = list(comments.get("list") or [])
         has_more = bool(comments.get("hasMore"))
         for r in api:
-            data = (r.get("json") or {}).get("data") or {}
+            data = r["json"].get("data") or {}
             items += data.get("comments") or []
             if "has_more" in data:
                 has_more = bool(data["has_more"])
@@ -303,12 +360,13 @@ class XiaohongshuCollector:
             self.start()
             self._load(self._ref_from_raw(video))
         box = self._open_comments
-        items: list[dict[str, Any]] = list(box["items"])
+        items: list[dict[str, Any]] = box["items"]
         if box["has_more"]:
             self._scroll_for(
-                "/comment/page", COMMENT_BOX,
+                "/comment/page", COMMENT_BOXES,
                 lambda d: items.extend(d.get("comments") or []),
                 lambda: len(normalize_comments(video.video_id, items)) >= top_n,
+                must_finish=False,
             )
         return normalize_comments(video.video_id, items)[:top_n]
 
@@ -326,7 +384,7 @@ class XiaohongshuCollector:
         tmp = Path(tempfile.mkdtemp(prefix="dl-", dir=work_dir))
         try:
             return fetch_file(stream["urls"], tmp / f"{video.video_id}.mp4", self.throttle,
-                              referer=f"{HOME}/")
+                              referer=f"{self.origin or HOME}/")
         except BaseException:
             shutil.rmtree(tmp, ignore_errors=True)  # 失败时不留下临时目录
             raise
