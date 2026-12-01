@@ -101,6 +101,7 @@ def collect(
             raise  # 不是这条视频的问题，不给它记任何状态
         except ItemUnavailable as e:
             conn.rollback()  # 这一步写到一半的内容先丢掉，免得下面记状态时一起提交
+            runner.check_stop()
             s.skipped += 1
             if video_id:
                 db.mark(conn, platform, video_id, stage, status="skipped", error=str(e))
@@ -111,6 +112,8 @@ def collect(
             return False
         except Exception as e:  # noqa: BLE001 单条失败不该让整批中断
             conn.rollback()  # 同上
+            # 已经收到停止请求：这次出错多半就是被打断造成的，不给视频记失败
+            runner.check_stop()
             s.failed += 1
             s.errors.append(f"{video_id or ref} {stage}: {e}")
             if video_id:
@@ -159,6 +162,7 @@ def collect(
                 if not attempt(ref, video_id, "metadata", do_fetch):
                     continue
                 f = box["f"]
+                runner.check_stop()  # 取回来了但已被要求停止：不写库，下次重取
                 video_id = f.video.video_id
                 is_new = db.get_video(conn, platform, video_id) is None
                 # 信息、字幕、「有字幕所以不用下音频」这几样一起写入
@@ -201,6 +205,7 @@ def collect(
 
                 def do_comments(video: Video = video) -> None:
                     got = collector.comments(video, cfg.limits.comments_top_n)
+                    runner.check_stop()  # 写库之前再看一眼，被打断的这一步不记完成
                     had = db.comment_count(conn, platform, video.video_id)
                     # 重取到的比已有的少（比如上次登录了、这次没登录）：只添不删，
                     # 既不丢已有的，也不漏新出现的。否则整批替换。
@@ -235,6 +240,7 @@ def collect(
                             media.to_speech_audio(src, dst, delete_source=False)
                         finally:
                             shutil.rmtree(raw.parent, ignore_errors=True)
+                    runner.check_stop()
                     db.set_audio_path(conn, platform, video.video_id, str(dst))
                     s.audio += 1
 

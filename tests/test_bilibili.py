@@ -354,3 +354,41 @@ def test_canonical_url_only_looks_at_the_video_path():
 
 def test_video_id_is_not_taken_from_the_query_string(collector):
     assert collector.video_id_of("https://www.bilibili.com/video/av123?from=BV13x41117TL") is None
+
+
+def test_slow_drip_response_can_be_abandoned_on_stop(tmp_path):
+    """服务器慢慢滴数据：收到停止请求后要能马上放手，而不是一直读下去。"""
+    import http.server
+    import threading
+
+    from content_pipeline import runner
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            try:
+                for _ in range(200):
+                    self.wfile.write(b" " * 20000)
+                    self.wfile.flush()
+                    time.sleep(0.1)
+            except OSError:
+                pass
+
+        def log_message(self, *a):
+            pass
+
+    import time
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    threading.Timer(0.5, runner.request_stop).start()
+    begin = time.monotonic()
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            Client(None, no_wait(), tmp_path / "t").get_json(
+                f"http://127.0.0.1:{srv.server_port}/x"
+            )
+    finally:
+        srv.shutdown()
+    assert time.monotonic() - begin < 5

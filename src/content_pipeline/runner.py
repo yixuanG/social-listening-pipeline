@@ -7,6 +7,7 @@ import shutil
 import signal
 import subprocess
 import threading
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -42,35 +43,45 @@ def require(tool: str) -> str:
 # 记下「该停了」，并终止所有登记在册的外部程序。之后程序在安全的位置
 # （刚登记完一个外部程序、等它结束之后、每次等待间隔时）检查这个记号并退出。
 
-_stop = threading.Event()
+# 这个记号只是一个普通的真假值，不用threading.Event：信号处理函数可能正好打断
+# 一段持有Event内部锁的代码，再去碰同一把锁就会把自己卡死。
+_stop = False
 _live: set[subprocess.Popen] = set()
 _live_lock = threading.Lock()
+_POLL_SECONDS = 0.2
 
 
 def request_stop() -> None:
-    """可以在信号处理函数里调用，也可以重复调用。"""
-    _stop.set()
+    """可以在信号处理函数里调用，也可以重复调用。不加锁、不等待。"""
+    global _stop
+    _stop = True
     for proc in list(_live):
         _kill_group(proc)
 
 
 def stop_requested() -> bool:
-    return _stop.is_set()
+    return _stop
 
 
 def check_stop() -> None:
-    if _stop.is_set():
+    if _stop:
         raise KeyboardInterrupt
 
 
 def reset_stop() -> None:
-    _stop.clear()
+    global _stop
+    _stop = False
 
 
 def sleep(seconds: float) -> None:
-    """可以被停止请求打断的等待。"""
-    if _stop.wait(seconds):
-        raise KeyboardInterrupt
+    """可以被停止请求打断的等待：每隔一小会儿看一眼停止记号。"""
+    deadline = time.monotonic() + seconds
+    while True:
+        check_stop()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        time.sleep(min(_POLL_SECONDS, remaining))
 
 
 def _kill_group(proc: subprocess.Popen) -> None:
@@ -131,7 +142,7 @@ def run(
         )
         with _live_lock:
             _live.add(proc)
-        if _stop.is_set():  # 停止请求正好在启动和登记之间到达：现在补上
+        if _stop:  # 停止请求正好在启动和登记之间到达：现在补上
             _kill_group(proc)
         threads = [
             threading.Thread(target=read, args=(proc.stdout.fileno(), out, False), daemon=True),
