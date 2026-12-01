@@ -68,10 +68,9 @@ def _forced_login(log: str) -> bool:
     return False
 
 
-def classify_failure(log: str, what: str, logged_in: bool) -> Exception:
-    """接口回了空结果：根据日志里这次请求新增的内容判断是哪一类失败。
+def trouble_in(log: str, logged_in: bool) -> Exception | None:
+    """日志里有没有「要登录」「被风控」「网络出错」的迹象。没有返回None。
 
-    what是这次在做什么：detail（单条作品）、comment、account、search、share。
     先判登录，再判风控：没登录时抖音回的也是一个空响应，和被拦截长得一样，只有响应头不同。
     """
     if _forced_login(log) or any(w in log for w in LOGIN_WORDS):
@@ -88,6 +87,18 @@ def classify_failure(log: str, what: str, logged_in: bool) -> Exception:
         return RiskControl("抖音返回的不是正常数据（可能是验证码页或被拦截）")
     if any(w in log for w in NETWORK_WORDS):
         return CollectError("TikTokDownloader请求抖音时超时或网络出错")
+    return None
+
+
+def classify_failure(log: str, what: str, logged_in: bool) -> Exception:
+    """接口回了空结果：根据日志里这次请求新增的内容判断是哪一类失败。
+
+    what是这次在做什么：detail（单条作品）、comment、account、search、share。
+    """
+    found = trouble_in(log, logged_in)
+    if found is not None:
+        return found
+    codes = set(_HTTP_CODE.findall(log))
     if not log.strip():
         return CollectError(
             "TikTokDownloader没有取到数据，也读不到它的日志，分不清原因。"
@@ -242,6 +253,12 @@ class Client:
             self.throttle.mark()
         log = self._log_since(before)
         data = reply.get("data")
+        # 翻好几页的请求，前几页成功、后面某一页被拦或出错时，它仍把已拿到的部分当成功返回。
+        # 所以有数据也要看日志：被风控必须整批停；半份列表不能当成全部
+        trouble = trouble_in(log, self.logged_in)
+        if trouble is not None and (data is None or not isinstance(trouble, CollectError)
+                                    or what in ("account", "search")):
+            raise trouble
         if data:
             return data, log
         if what == "comment" and NO_COMMENTS in log:

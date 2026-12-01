@@ -308,6 +308,28 @@ def test_half_a_listing_from_an_expired_login_is_not_taken_as_the_whole(tool, tm
         make(tool, tmp_path).refs_for_creator(SEC)
 
 
+@pytest.mark.parametrize("path, run, late_log, kind", [
+    ("/douyin/account", lambda c: c.refs_for_creator(SEC), "Response Code: 403\n", RiskControl),
+    ("/douyin/search/video", lambda c: c.refs_for_topic("数学", 30), EMPTY_BODY, RiskControl),
+    ("/douyin/account", lambda c: c.refs_for_creator(SEC), "[ERROR]: 请求超时\n", CollectError),
+    ("/douyin/comment", lambda c: c.comments(douyin.normalize_video(aweme()), 50),
+     "...verify_center...\n", RiskControl),
+])
+def test_pages_fetched_before_trouble_are_not_passed_off_as_success(
+    tool, tmp_path, path, run, late_log, kind
+):
+    first_page = [{"cid": "1", "text": "好", "reply_id": "0", **aweme()}]
+    tool.routes[path] = [(first_page, OK, "Response Code: 200\n" + late_log)]
+    with pytest.raises(kind):
+        run(make(tool, tmp_path))
+
+
+def test_comments_cut_short_by_a_network_error_are_kept(tool, tmp_path):
+    items = [{"cid": "1", "text": "好", "reply_id": "0"}]
+    tool.routes["/douyin/comment"] = [(items, OK, "Response Code: 200\n[ERROR]: 请求超时\n")]
+    assert len(make(tool, tmp_path).comments(douyin.normalize_video(aweme()), 50)) == 1
+
+
 def test_search_asks_for_enough_pages_and_trims_to_the_limit(tool, tmp_path):
     cards = [{"aweme_info": aweme(str(n) * 19)} for n in range(1, 8)]
     tool.routes["/douyin/search/video"] = [(cards, OK, "")]

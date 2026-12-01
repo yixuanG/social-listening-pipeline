@@ -32,7 +32,6 @@ SEARCH_PAGE_SIZE = 10
 # 拉博主全部作品时，TikTokDownloader一次请求会自己翻完所有页（每页之间它自己停几秒），
 # 作品多的博主要等很久
 LIST_TIMEOUT = 1800
-LOGIN_ENDED_EARLY = "未登录，数据获取已提前结束"
 EXPIRY_MARGIN = 120
 
 
@@ -59,11 +58,6 @@ class DouyinCollector:
         data, log = self.client.call(
             "/douyin/account", {"sec_user_id": sec_uid, "tab": "post"}, "account", LIST_TIMEOUT
         )
-        if LOGIN_ENDED_EARLY in log:
-            # 它把翻到一半的结果当成功返回了：不能拿半份列表当全部
-            raise LoginRequired(
-                "抖音登录信息已失效（作品列表只取到一部分），请重新导出cookies/douyin.txt"
-            )
         return self._remember(data if isinstance(data, list) else [])
 
     def refs_for_topic(self, topic: str, limit: int) -> list[str]:
