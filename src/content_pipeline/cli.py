@@ -195,21 +195,34 @@ def cmd_collect(cfg: config_mod.Config, args: argparse.Namespace) -> int:
 
 def cmd_import(cfg: config_mod.Config, args: argparse.Namespace) -> int:
     """把一个文件夹里已经下好的视频登记进库。不联网。"""
+    import fcntl
     from pathlib import Path
 
     from . import local_import, pipeline, runner
     from .throttle import Throttle
 
+    folder = Path(args.folder).expanduser().resolve()
+    data = cfg.data_dir.resolve()
+    if folder == data or data in folder.parents or folder in data.parents:
+        # 不然会把管线自己转出来的音频又当成新视频导一遍
+        print("要导入的文件夹不能是数据目录，也不能在它里面或把它包在里面。", file=sys.stderr)
+        return 2
     try:
-        collector = local_import.LocalCollector(
-            Path(args.folder).expanduser(), args.platform, args.creator or ""
-        )
+        collector = local_import.LocalCollector(folder, args.platform, args.creator or "")
         refs = collector.refs()
     except local_import.BadImport as e:
         print(e, file=sys.stderr)
         return 2
     if not refs:
         print("这个文件夹里没有找到视频或音频文件。", file=sys.stderr)
+        return 2
+    # 和采集共用一把锁：两个一起跑会抢同一个转码中的文件
+    cfg.data_dir.mkdir(parents=True, exist_ok=True)
+    lock = (cfg.data_dir / "collect.lock").open("w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("已经有一个采集或导入在运行，等它结束再试。", file=sys.stderr)
         return 2
     runner.reset_stop()
     previous = install_stop_handlers()
@@ -230,7 +243,7 @@ def cmd_import(cfg: config_mod.Config, args: argparse.Namespace) -> int:
     if s.stopped_reason:
         print(f"提前停止：{s.stopped_reason}")
         return 3
-    if s.audio or s.new_videos:
+    if s.audio:
         print("接下来运行 cpipe transcribe 转成文字。")
     return 1 if s.failed else 0
 
@@ -390,7 +403,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("folder", help="放视频的文件夹。里面可以有一份manifest.csv补充标题、博主等")
     p.add_argument("--platform", choices=PLATFORMS, default="channels",
                    help="这些视频算哪个平台的（默认视频号）")
-    p.add_argument("--creator", help="博主名字。清单里没写、也没按博主分子文件夹时用它")
+    p.add_argument("--creator", help="博主名字。清单里没写时用它；也没给时用子文件夹名")
     p.set_defaults(func=cmd_import)
 
     p = sub.add_parser("login", help="开浏览器窗口登录（小红书用）")

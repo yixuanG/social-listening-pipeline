@@ -45,7 +45,8 @@ def test_folder_is_imported_and_the_users_files_are_left_alone(conn, cfg, folder
     assert set(rows) == {"第一条", "第二条"}
     one, two = rows["第一条"], rows["第二条"]
     assert one["platform"] == "channels" and one["video_id"].startswith("local_")
-    assert one["duration_seconds"] == 12.5 and one["url"].startswith("file://")
+    assert one["duration_seconds"] == 12.5
+    assert one["url"] == ""  # 没给链接就留空：导出的表格里不出现本机路径
     assert one["name"] is None and two["name"] == "老王讲数学"  # 子文件夹名当博主
     audio = cfg.audio_dir / "channels" / f"{two['video_id']}.mp3"
     assert audio.read_bytes() == b"mp3:two"
@@ -76,32 +77,111 @@ def test_same_size_different_content_are_different_videos(tmp_path):
 def test_manifest_fills_in_what_the_file_cannot_tell(conn, cfg, folder):
     (folder / "manifest.csv").write_text(
         "﻿file,video_id,url,title,creator,published_at,likes,comments_count\n"
-        "第一条.mp4,export/abc123,https://channels.example.invalid/v/1,考研数学冲刺,小林,"
+        "第一条.mp4,export_abc-123,https://channels.example.invalid/v/1,考研数学冲刺,小林,"
         '2026-11-30 20:30,"1,234",56\n'
         "老王讲数学/第二条.MOV,,,,,1796000000,,\n", encoding="utf-8")
-    run(conn, cfg, LocalCollector(folder, "channels", creator="命令里给的名字"))
-    v = dict(conn.execute("SELECT * FROM videos WHERE video_id='export/abc123'").fetchone())
+    s = run(conn, cfg, LocalCollector(folder, "channels", creator="命令里给的名字"))
+    assert (s.new_videos, s.audio, s.failed) == (2, 2, 0)
+    assert (cfg.audio_dir / "channels" / "export_abc-123.mp3").exists()
+    v = dict(conn.execute("SELECT * FROM videos WHERE video_id='export_abc-123'").fetchone())
     assert (v["title"], v["url"], v["likes"], v["comments_count"]) == (
         "考研数学冲刺", "https://channels.example.invalid/v/1", 1234, 56)
     assert v["published_at"] is not None and v["creator_id"] == "local:小林"
-    other = dict(conn.execute("SELECT * FROM videos WHERE video_id!='export/abc123'").fetchone())
+    other = dict(conn.execute("SELECT * FROM videos WHERE video_id!='export_abc-123'").fetchone())
     assert other["title"] == "第二条" and other["published_at"] == 1796000000
     assert other["creator_id"] == "local:命令里给的名字"  # 清单没写：命令里的优先于文件夹名
 
 
 @pytest.mark.parametrize("text, word", [
     ("title\n标题\n", "file"),
-    ("file\n不存在.mp4\n", "找不到文件"),
-    ("file\n../外面.mp4\n", "文件夹里面"),
-    ("file,published_at\n第一条.mp4,昨天\n", "时间"),
-    ("file,likes\n第一条.mp4,很多\n", "数字"),
+    ("file\n第一条.mp4\n不存在.mp4\n", "第3行：找不到文件"),
+    ("file\n../外面.mp4\n", "第2行：文件要在这个文件夹里面"),
+    ("file,published_at\n第一条.mp4,2026-12-01\n老王讲数学/第二条.MOV,昨天\n",
+     "第3行：看不懂的时间"),
+    ("file,likes\n第一条.mp4,很多\n", "第2行：likes这一列应该是数字"),
+    ("file,likes\n第一条.mp4,inf\n", "第2行：likes"),
+    ("file,video_id\n第一条.mp4,export/abc123\n", "第2行：video_id只能用"),
+    ("file,video_id\n第一条.mp4,..\n", "第2行：video_id只能用"),
+    ("file,video_id\n第一条.mp4,same\n老王讲数学/第二条.MOV,same\n", "第3行：video_id和第2行重复"),
+    ("file\n第一条.mp4\n第一条.mp4\n", "第3行：这个文件在清单里写了两次"),
 ])
-def test_bad_manifest_says_which_line_and_why(conn, cfg, folder, tmp_path, text, word):
+def test_bad_manifest_names_the_line_and_imports_nothing(
+    conn, cfg, folder, tmp_path, monkeypatch, capsys, text, word
+):
     (tmp_path / "外面.mp4").write_bytes(b"x")
     (folder / "manifest.csv").write_text(text, encoding="utf-8")
     with pytest.raises(BadImport, match=word):
-        collector = LocalCollector(folder, "channels")
-        collector.fetch(str((folder / "第一条.mp4").resolve()))
+        LocalCollector(folder, "channels")
+    # 走命令也一样：前面几行再正常，也一条都不导入
+    config = tmp_path / "config.toml"
+    config.write_text(f'data_dir = "{tmp_path / "data"}"\n', encoding="utf-8")
+    monkeypatch.setenv("CONTENT_PIPELINE_CONFIG", str(config))
+    assert cli.main(["import", str(folder)]) == 2
+    assert db.counts(conn)["videos"] == 0 and word.split("：")[-1][:4] in capsys.readouterr().err
+
+
+def test_manifest_saved_in_another_encoding_or_with_untidy_headers(conn, cfg, folder):
+    (folder / "manifest.csv").write_bytes("file,title\n第一条.mp4,标题\n".encode("gbk"))
+    with pytest.raises(BadImport, match="UTF-8"):
+        LocalCollector(folder, "channels")
+    (folder / "manifest.csv").write_text(" File , Title \n第一条.mp4,新标题\n", encoding="utf-8")
+    c = LocalCollector(folder, "channels")
+    assert c.fetch(str((folder / "第一条.mp4").resolve())).video.title == "新标题"
+
+
+def test_missing_ffprobe_only_leaves_the_duration_empty(conn, folder, tmp_path, monkeypatch):
+    def fake_convert(src, dst, delete_source=True):
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes(b"mp3")
+        return dst
+
+    monkeypatch.setattr(media, "to_speech_audio", fake_convert)
+    monkeypatch.setenv("PATH", str(tmp_path / "空的PATH"))  # 这里面什么工具都没有
+    s = run(conn, Config(data_dir=tmp_path / "data"), LocalCollector(folder, "channels"))
+    assert (s.new_videos, s.audio, s.failed, s.stopped_reason) == (2, 2, 0, "")
+    assert [r[0] for r in conn.execute("SELECT duration_seconds FROM videos")] == [None, None]
+
+
+def test_links_pointing_outside_are_ignored_and_duplicates_count_once(folder, tmp_path):
+    outside = tmp_path / "外面.mp4"
+    outside.write_bytes(b"x")
+    (folder / "指到外面.mp4").symlink_to(outside)
+    (folder / "又一个名字.mp4").symlink_to(folder / "第一条.mp4")
+    assert [p.name for p in local_import.find_files(folder)] == ["第一条.mp4", "第二条.MOV"]
+
+
+def test_keep_video_setting_still_leaves_the_users_file_in_place(conn, cfg, folder):
+    import dataclasses
+
+    keep = dataclasses.replace(cfg, limits=dataclasses.replace(cfg.limits, keep_video=True))
+    s = run(conn, keep, LocalCollector(folder, "channels"))
+    assert s.audio == 2 and (folder / "第一条.mp4").read_bytes() == b"one"
+    assert len(list((keep.audio_dir / "channels" / "original").iterdir())) == 2
+
+
+def test_data_folder_itself_cannot_be_imported(conn, cfg, tmp_path, monkeypatch, capsys):
+    data = tmp_path / "data"
+    (data / "audio" / "channels").mkdir(parents=True)
+    (data / "audio" / "channels" / "x.mp3").write_bytes(b"x")
+    config = tmp_path / "config.toml"
+    config.write_text(f'data_dir = "{data}"\n', encoding="utf-8")
+    monkeypatch.setenv("CONTENT_PIPELINE_CONFIG", str(config))
+    for target in (data, data / "audio", tmp_path):
+        assert cli.main(["import", str(target)]) == 2
+    assert "数据目录" in capsys.readouterr().err and db.counts(conn)["videos"] == 0
+
+
+def test_import_waits_its_turn_when_a_collect_is_running(conn, cfg, folder, tmp_path, monkeypatch):
+    import fcntl
+
+    data = tmp_path / "data"
+    config = tmp_path / "config.toml"
+    config.write_text(f'data_dir = "{data}"\n', encoding="utf-8")
+    monkeypatch.setenv("CONTENT_PIPELINE_CONFIG", str(config))
+    with (data / "collect.lock").open("w") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        assert cli.main(["import", str(folder)]) == 2
+    assert db.counts(conn)["videos"] == 0
 
 
 def test_source_file_gone_before_audio_step_is_skipped_not_fatal(conn, cfg, folder):
@@ -115,6 +195,10 @@ def test_source_file_gone_before_audio_step_is_skipped_not_fatal(conn, cfg, fold
     assert not list(cfg.tmp_dir.glob("import-*"))
 
 
+def _refuse(src, dst, delete_source=True):
+    raise media.MediaError("转音频失败")
+
+
 def test_command_reports_and_handles_an_empty_or_missing_folder(
     conn, cfg, folder, tmp_path, monkeypatch, capsys
 ):
@@ -124,6 +208,10 @@ def test_command_reports_and_handles_an_empty_or_missing_folder(
     assert cli.main(["import", str(folder), "--creator", "老王"]) == 0
     out = capsys.readouterr().out
     assert "文件2个，新登记2条" in out and "cpipe transcribe" in out
+    (folder / "假的.mp4").write_bytes(b"not a video")
+    monkeypatch.setattr(media, "to_speech_audio", _refuse)
+    assert cli.main(["import", str(folder)]) == 1
+    assert "cpipe transcribe" not in capsys.readouterr().out  # 一个都没转成就不提示下一步
     empty = tmp_path / "空的"
     empty.mkdir()
     assert cli.main(["import", str(empty)]) == 2

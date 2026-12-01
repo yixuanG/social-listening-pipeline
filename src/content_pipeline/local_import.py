@@ -12,13 +12,15 @@ from __future__ import annotations
 
 import csv
 import hashlib
+import re
 import shutil
 import tempfile
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 from . import runner
-from .errors import ItemUnavailable
+from .errors import ItemUnavailable, ToolMissing
 from .models import Comment, Creator, Video
 from .pipeline import Fetched
 
@@ -26,6 +28,7 @@ MEDIA_SUFFIXES = {".mp4", ".mov", ".mkv", ".webm", ".flv", ".m4v", ".m4a", ".mp3
 MANIFEST = "manifest.csv"
 HASH_BYTES = 1024 * 1024
 COUNTS = ("likes", "comments_count", "favorites", "shares")
+_SAFE_ID = re.compile(r"[A-Za-z0-9_.@-]+")
 
 
 class BadImport(Exception):
@@ -62,41 +65,79 @@ def _number(text: str, column: str) -> int | None:
         return None
     try:
         return int(float(text))
-    except ValueError as e:
+    except (ValueError, OverflowError) as e:
         raise BadImport(f"{column}这一列应该是数字：{text}") from e
 
 
-def read_manifest(folder: Path) -> dict[str, dict[str, str]]:
-    """清单里每个文件的补充信息，按文件的完整路径索引。没有清单返回空。"""
+def read_manifest(folder: Path) -> dict[str, dict[str, Any]]:
+    """清单里每个文件的补充信息，按文件的完整路径索引。没有清单返回空。
+
+    整份清单在这里一次查完：有一行不对就整个不导入，并说出是第几行。
+    时间和数字在这里就转好（published_at是秒级时间戳，几个数字是整数或None）。
+    """
     path = folder / MANIFEST
     if not path.exists():
         return {}
-    out: dict[str, dict[str, str]] = {}
-    with path.open(newline="", encoding="utf-8-sig") as f:  # Excel存的带BOM，也认
-        reader = csv.DictReader(f)
-        if "file" not in (reader.fieldnames or []):
-            raise BadImport(f"{path}里要有一列叫file，写每个视频的文件名")
-        for n, row in enumerate(reader, 2):
-            name = (row.get("file") or "").strip()
-            if not name:
-                continue
-            target = (folder / name).resolve()
-            if folder.resolve() not in target.parents:
-                raise BadImport(f"{path}第{n}行：文件要在这个文件夹里面：{name}")
-            if not target.is_file():
-                raise BadImport(f"{path}第{n}行：找不到文件：{name}")
-            out[str(target)] = {k: (v or "").strip() for k, v in row.items() if k}
+    root = folder.resolve()
+    out: dict[str, dict[str, Any]] = {}
+    ids: dict[str, int] = {}
+    try:
+        with path.open(newline="", encoding="utf-8-sig") as f:  # Excel存的带BOM，也认
+            rows = list(csv.reader(f))
+    except UnicodeDecodeError as e:
+        raise BadImport(f"{path}不是UTF-8编码。请在Excel里另存为「CSV UTF-8」") from e
+    if not rows:
+        return {}
+    header = [h.strip().lower() for h in rows[0]]  # 列名多了空格、大小写不同都认
+    if "file" not in header:
+        raise BadImport(f"{path}里要有一列叫file，写每个视频的文件名")
+    for n, cells in enumerate(rows[1:], 2):
+        row = {k: (v or "").strip() for k, v in zip(header, cells, strict=False) if k}
+        name = row.get("file", "")
+        if not name:
+            continue
+        where = f"{path}第{n}行"
+        target = (folder / name).resolve()
+        if root not in target.parents:
+            raise BadImport(f"{where}：文件要在这个文件夹里面：{name}")
+        if not target.is_file():
+            raise BadImport(f"{where}：找不到文件：{name}")
+        if str(target) in out:
+            raise BadImport(f"{where}：这个文件在清单里写了两次：{name}")
+        video_id = row.get("video_id", "")
+        if video_id:
+            # 编号会用来给音频文件起名，所以不能带斜杠之类的
+            if not _SAFE_ID.fullmatch(video_id) or ".." in video_id:
+                raise BadImport(
+                    f"{where}：video_id只能用字母、数字和 _ - . @，不能有斜杠或空格：{video_id}"
+                )
+            if video_id in ids:
+                raise BadImport(f"{where}：video_id和第{ids[video_id]}行重复了：{video_id}")
+            ids[video_id] = n
+        try:
+            parsed: dict[str, Any] = dict(row)
+            parsed["published_at"] = _timestamp(row.get("published_at", ""))
+            for column in COUNTS:
+                parsed[column] = _number(row.get(column, ""), column)
+        except BadImport as e:
+            raise BadImport(f"{where}：{e}") from e
+        out[str(target)] = parsed
     return out
 
 
 def find_files(folder: Path) -> list[Path]:
-    """文件夹里（含子文件夹）所有的视频、音频文件，按路径排序。"""
+    """文件夹里（含子文件夹）所有的视频、音频文件，按路径排序。
+
+    通过快捷方式指到文件夹外面的不算；几个快捷方式指向同一个文件的只算一次。
+    """
     if not folder.is_dir():
         raise BadImport(f"不是一个文件夹：{folder}")
-    return sorted(
+    root = folder.resolve()
+    found = {
         p.resolve() for p in folder.rglob("*")
         if p.is_file() and p.suffix.lower() in MEDIA_SUFFIXES and not p.name.startswith(".")
-    )
+    }
+    return sorted(p for p in found if root in p.parents)
 
 
 class LocalCollector:
@@ -106,7 +147,7 @@ class LocalCollector:
         self.platform = platform
         self.folder = folder.resolve()
         self.creator = creator.strip()
-        self.manifest = read_manifest(self.folder)
+        self.manifest: dict[str, dict[str, Any]] = read_manifest(self.folder)
         self._ids: dict[str, str] = {}
 
     def refs(self) -> list[str]:
@@ -120,7 +161,7 @@ class LocalCollector:
 
     def video_id_of(self, ref: str) -> str | None:
         if ref not in self._ids:
-            given = self.manifest.get(ref, {}).get("video_id", "")
+            given = self.manifest.get(ref, {}).get("video_id") or ""
             self._ids[ref] = given or file_id(Path(ref))
         return self._ids[ref]
 
@@ -134,13 +175,14 @@ class LocalCollector:
         video = Video(
             platform=self.platform,
             video_id=self.video_id_of(ref) or "",
-            url=info.get("url") or path.as_uri(),
+            # 没给链接就留空，不写本机路径：导出的表格可能会发给别人。原文件在哪记在raw里
+            url=info.get("url") or "",
             title=info.get("title") or path.stem,
             creator_id=creator_id,
-            published_at=_timestamp(info.get("published_at", "")),
+            published_at=info.get("published_at"),
             duration_seconds=_duration(path),
-            **{c: _number(info.get(c, ""), c) for c in COUNTS},
-            raw={"local_file": str(path), "manifest": info},
+            **{c: info.get(c) for c in COUNTS},
+            raw={"local_file": str(path), "manifest": {k: v for k, v in info.items() if v}},
         )
         creator = Creator(self.platform, creator_id, name) if creator_id else None
         return Fetched(video=video, creator=creator)
@@ -170,6 +212,6 @@ def _duration(path: Path) -> float | None:
              "-of", "default=nw=1:nk=1", str(path)], timeout=60,
         )
         return float(r.stdout.strip()) if r.ok and r.stdout.strip() else None
-    except (OSError, ValueError):
+    except (OSError, ValueError, ToolMissing):
         return None
 
