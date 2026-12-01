@@ -97,8 +97,8 @@ def cmd_collect(cfg: config_mod.Config, args: argparse.Namespace) -> int:
     runner.reset_stop()  # 同一个进程里上一次采集留下的停止记号不带到这一次
     previous = install_stop_handlers()
 
-    conn = _open(cfg)
     try:
+        conn = _open(cfg)
         s = pipeline.collect(
             conn, cfg, collector, throttle,
             creator=args.creator or "", topic=args.topic or "",

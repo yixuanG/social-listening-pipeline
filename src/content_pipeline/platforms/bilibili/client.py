@@ -6,6 +6,7 @@ import http.cookiejar
 import json
 import shutil
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -140,6 +141,43 @@ class Client:
         except json.JSONDecodeError as e:
             raise CollectError(f"yt-dlp的输出不是JSON：{e}") from e
 
+    def _fetch(self, opener, req, timeout: float) -> str:
+        """发一次请求，取回完整的响应正文。
+
+        真正的收发放在另一个线程里做，这里每隔一小会儿看一眼：收到停止请求就立刻放手，
+        超过总时限也放手。直接在这里读的话，一次读取可能等很久（服务器慢慢滴数据时
+        甚至没有上限），期间既不能响应Ctrl-C，也兑现不了总时限。
+        """
+        box: dict[str, Any] = {}
+
+        def work() -> None:
+            try:
+                with opener.open(req, timeout=timeout) as resp:
+                    box["body"] = resp.read()  # 正文比声明的长度短时这里会报错
+            except BaseException as e:  # noqa: BLE001 带回主线程再分类
+                box["error"] = e
+
+        worker = threading.Thread(target=work, daemon=True)
+        worker.start()
+        deadline = time.monotonic() + MAX_RESPONSE_SECONDS
+        # 放手时不去关那个连接：另一个线程正在读，关它会一直等到那次读取结束。
+        # 那个线程是后台线程，读完或超时后自己结束，不妨碍程序退出。
+        while worker.is_alive():
+            runner.check_stop()
+            if time.monotonic() > deadline:
+                raise CollectError(f"响应超过{MAX_RESPONSE_SECONDS}秒还没收完")
+            worker.join(0.1)
+        err = box.get("error")
+        if isinstance(err, urllib.error.HTTPError):
+            if err.code in (401, 403, 412, 429):
+                raise RiskControl(f"B站风控：HTTP {err.code}") from err
+            raise CollectError(f"HTTP {err.code}") from err
+        if isinstance(err, KeyboardInterrupt):
+            raise err
+        if err is not None:
+            raise CollectError(f"网络错误：{err}") from err
+        return box["body"].decode("utf-8", errors="replace")
+
     def get_json(self, url: str, timeout: float = 20) -> dict[str, Any]:
         """请求B站的JSON接口。"""
         jar = http.cookiejar.MozillaCookieJar()
@@ -152,27 +190,7 @@ class Client:
             url, headers={"User-Agent": USER_AGENT, "Referer": "https://www.bilibili.com/"}
         )
         try:
-            deadline = time.monotonic() + MAX_RESPONSE_SECONDS
-            chunks: list[bytes] = []
-            with opener.open(req, timeout=timeout) as resp:
-                # 一小块一小块读：既能在收到停止请求时马上放手，
-                # 也给整个响应设了总时限（单次读取的超时管不住慢慢滴数据的情况）
-                while True:
-                    runner.check_stop()
-                    if time.monotonic() > deadline:
-                        raise CollectError(f"响应超过{MAX_RESPONSE_SECONDS}秒还没收完")
-                    chunk = resp.read(16384)
-                    if not chunk:
-                        break
-                    chunks.append(chunk)
-            body = b"".join(chunks).decode("utf-8", errors="replace")
-        except urllib.error.HTTPError as e:
-            if e.code in (401, 403, 412, 429):
-                raise RiskControl(f"B站风控：HTTP {e.code}") from e
-            raise CollectError(f"HTTP {e.code}") from e
-        except (urllib.error.URLError, TimeoutError) as e:
-            raise CollectError(f"网络错误：{e}") from e
-        try:
+            body = self._fetch(opener, req, timeout)
             data = json.loads(body)
         except json.JSONDecodeError as e:
             # 被拦截时B站返回一个网页而不是JSON。也可能是维护页或内容不完整，
