@@ -193,6 +193,48 @@ def cmd_collect(cfg: config_mod.Config, args: argparse.Namespace) -> int:
     return 1 if s.failed else 0
 
 
+def cmd_import(cfg: config_mod.Config, args: argparse.Namespace) -> int:
+    """把一个文件夹里已经下好的视频登记进库。不联网。"""
+    from pathlib import Path
+
+    from . import local_import, pipeline, runner
+    from .throttle import Throttle
+
+    try:
+        collector = local_import.LocalCollector(
+            Path(args.folder).expanduser(), args.platform, args.creator or ""
+        )
+        refs = collector.refs()
+    except local_import.BadImport as e:
+        print(e, file=sys.stderr)
+        return 2
+    if not refs:
+        print("这个文件夹里没有找到视频或音频文件。", file=sys.stderr)
+        return 2
+    runner.reset_stop()
+    previous = install_stop_handlers()
+    try:
+        conn = _open(cfg)
+        s = pipeline.collect(conn, cfg, collector, Throttle(0, 0), videos=refs)  # 本地文件不用等
+    except KeyboardInterrupt:
+        print("\n已中断。再次运行同一条命令会从断点继续。", file=sys.stderr)
+        return 130
+    finally:
+        restore_handlers(previous)
+    print(
+        f"\n本次任务编号{s.run_id}：文件{s.found}个，新登记{s.new_videos}条，"
+        f"以前导入过{s.already_had}条，转好音频{s.audio}个，失败{s.failed}次"
+    )
+    for line in s.errors:
+        print(f"  {line}")
+    if s.stopped_reason:
+        print(f"提前停止：{s.stopped_reason}")
+        return 3
+    if s.audio or s.new_videos:
+        print("接下来运行 cpipe transcribe 转成文字。")
+    return 1 if s.failed else 0
+
+
 def cmd_login(cfg: config_mod.Config, args: argparse.Namespace) -> int:
     """开一个浏览器窗口让使用者登录。登录状态留在这个平台专用的资料目录里。"""
     from . import browser as browser_mod
@@ -343,6 +385,13 @@ def main(argv: list[str] | None = None) -> int:
         help="信息、字幕、评论重新取一遍（比如上次没登录，这次登录了）。音频不重下",
     )
     p.set_defaults(func=cmd_collect)
+
+    p = sub.add_parser("import", help="把一个文件夹里已经下好的视频登记进库（不联网）")
+    p.add_argument("folder", help="放视频的文件夹。里面可以有一份manifest.csv补充标题、博主等")
+    p.add_argument("--platform", choices=PLATFORMS, default="channels",
+                   help="这些视频算哪个平台的（默认视频号）")
+    p.add_argument("--creator", help="博主名字。清单里没写、也没按博主分子文件夹时用它")
+    p.set_defaults(func=cmd_import)
 
     p = sub.add_parser("login", help="开浏览器窗口登录（小红书用）")
     p.add_argument("platform", choices=PLATFORMS)

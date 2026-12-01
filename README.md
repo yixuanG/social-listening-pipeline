@@ -12,7 +12,7 @@
 | 主题相关性筛选 | 已实测跑通（规则+任意OpenAI兼容的大模型接口） |
 | 抖音 | 单条视频的信息、热评、音频已实测跑通；博主全部作品、关键词搜索已写好，需要登录信息，待实测。用法见[docs/抖音.md](docs/抖音.md) |
 | 小红书 | 单条视频笔记的信息、音频、前10条评论已实测跑通（不登录）；博主全部笔记、关键词搜索、更多评论已写好，需要登录，待实测。用法见[docs/小红书.md](docs/小红书.md) |
-| 视频号 | 未开始，可认领 |
+| 视频号 | 只支持从文件夹导入已经下好的视频（已实测）。自动采集没有做，原因和可选的路见[docs/视频号.md](docs/视频号.md) |
 
 需求见[docs/PRD.md](docs/PRD.md)，开发顺序见[docs/PLAN.md](docs/PLAN.md)。
 
@@ -112,7 +112,7 @@ uv run cpipe export --topic 考研数学             # 按主题导出，默认�
 |---|---|
 | B站 | [yt-dlp](https://github.com/yt-dlp/yt-dlp) |
 | 抖音 | [TikTokDownloader](https://github.com/JoeanAmier/TikTokDownloader) |
-| 视频号 | [wx_channels_download](https://github.com/ltaoo/wx_channels_download) |
+| 视频号 | 没有接外部工具，只支持从文件夹导入 |
 
 ## 用途和免责
 
