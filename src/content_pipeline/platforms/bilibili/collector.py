@@ -26,8 +26,10 @@ from .client import LOGIN_LOST_MARKER, Client, CollectError
 COMMENTS_PAGE_SIZE = 20
 AUDIO_FORMAT = "bestaudio[ext=m4a]/bestaudio/best"
 # 实测：B站有的下载服务器（upos-sz-mirrorcosov）会拒绝不带分段范围的请求，返回HTTP 567；
-# 带上范围就正常。让yt-dlp分段下载，每个请求都会带范围。
-AUDIO_CHUNK = "10M"
+# 带上范围就正常。--http-chunk-size让yt-dlp的下载请求带上范围。
+# 取一个比任何音频都大的值：请求里有范围，但整个文件仍然一次下完，
+# 不会拆成好几个连续请求（那些请求之间yt-dlp不等待）。
+AUDIO_CHUNK = "4000M"
 
 _VIDEO_PATH = re.compile(r"/video/(BV[0-9A-Za-z]{10}|av\d+)", re.I)
 

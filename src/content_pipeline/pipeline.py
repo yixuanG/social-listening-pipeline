@@ -208,7 +208,11 @@ def collect(
 
                 attempt(ref, video_id, "comments", do_comments)
 
-            # 第三步：音频。有字幕的视频这一步已标记跳过
+            # 第三步：音频。已经有逐字稿（平台字幕、转写或人工稿）就不用下
+            if not db.is_done(conn, platform, video_id, "audio") and (
+                db.transcript_source(conn, platform, video_id) is not None
+            ):
+                db.mark(conn, platform, video_id, "audio", status="skipped", error="已有逐字稿")
             if not db.is_done(conn, platform, video_id, "audio"):
 
                 def do_audio(video: Video = video) -> None:

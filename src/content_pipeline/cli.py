@@ -41,6 +41,7 @@ def cmd_export(cfg: config_mod.Config, args: argparse.Namespace) -> int:
 
 def cmd_collect(cfg: config_mod.Config, args: argparse.Namespace) -> int:
     import fcntl
+    import signal
 
     from . import pipeline
     from .throttle import Throttle
@@ -69,6 +70,12 @@ def cmd_collect(cfg: config_mod.Config, args: argparse.Namespace) -> int:
     collector = BilibiliCollector(client)
     if not client.logged_in:
         print("没有登录信息：只能采指定的单条视频，取不到字幕，评论最多3条。")
+
+    # 被kill（SIGTERM）时按Ctrl-C同样处理，这样正在跑的外部程序会被一并终止
+    def _terminate(signum, frame):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, _terminate)
 
     conn = _open(cfg)
     s = pipeline.collect(

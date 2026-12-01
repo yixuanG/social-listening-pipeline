@@ -337,3 +337,16 @@ def test_keep_video_original_survives_a_failed_conversion(conn, cfg, monkeypatch
     s = run(conn, keep, Fake(), videos=["BV1"])
     assert s.failed == 1
     assert (keep.audio_dir / "bilibili" / "original" / "BV1.m4a").exists()
+
+
+# ---- 最终确认时指出的问题 ----
+
+
+def test_transcript_added_between_runs_cancels_pending_audio(conn, cfg):
+    from content_pipeline.models import Transcript
+
+    run(conn, cfg, Fake(fail={("audio", "BV1"): RuntimeError("失败")}), videos=["BV1"])
+    db.save_transcript(conn, Transcript("bilibili", "BV1", "人工稿", "external"))
+    again = Fake()
+    run(conn, cfg, again, videos=["BV1"])  # 普通续采，不加refresh
+    assert again.calls == [] and db.is_done(conn, "bilibili", "BV1", "audio")

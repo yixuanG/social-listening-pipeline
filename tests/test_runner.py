@@ -92,3 +92,39 @@ def test_grandchild_holding_the_pipes_does_not_lose_output_or_hang():
     r = runner.run(script(code), timeout=60)
     assert r.stdout == "tail\n" and r.returncode == 0
     assert time.monotonic() - start < 10
+
+
+def test_sigterm_to_cli_also_stops_the_external_program(tmp_path):
+    """采集被kill时，正在跑的外部程序不能留下继续请求。"""
+    import os
+    import signal
+    import subprocess
+
+    pidfile = tmp_path / "child.pid"
+    parent = (
+        "import signal, sys\n"
+        "from content_pipeline import runner\n"
+        "def term(s, f): raise KeyboardInterrupt\n"
+        "signal.signal(signal.SIGTERM, term)\n"
+        f"child = 'import os, time; open({str(pidfile)!r}, \"w\").write(str(os.getpid())); "
+        "time.sleep(60)'\n"
+        "try:\n"
+        "    runner.run([sys.executable, '-c', child], timeout=120)\n"
+        "except KeyboardInterrupt:\n"
+        "    sys.exit(130)\n"
+    )
+    p = subprocess.Popen([PY, "-c", parent])
+    deadline = time.monotonic() + 10
+    while not pidfile.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    time.sleep(0.2)
+    child_pid = int(pidfile.read_text())
+    p.send_signal(signal.SIGTERM)
+    assert p.wait(timeout=10) == 130
+    time.sleep(0.3)
+    try:
+        os.kill(child_pid, 0)
+        alive = True
+    except ProcessLookupError:
+        alive = False
+    assert not alive
