@@ -1,0 +1,114 @@
+{
+ "note": {
+  "noteId": "6ad5e1fd00000000280278e3",
+  "xsecToken": "TOKEN_NOTE",
+  "type": "video",
+  "title": "示例标题｜一条视频笔记",
+  "desc": "这是正文第一行\n第二行 #示例话题[话题]#",
+  "time": 1792401917000,
+  "lastUpdateTime": 1792401917000,
+  "user": {
+   "userId": "5f00000000000000000000aa",
+   "nickname": "示例博主",
+   "xsecToken": "TOKEN_USER"
+  },
+  "interactInfo": {
+   "commentCount": "132",
+   "likedCount": "2,607",
+   "collectedCount": "2,296",
+   "shareCount": "1,353"
+  },
+  "tagList": [
+   {
+    "id": "1",
+    "name": "示例话题",
+    "type": "topic"
+   },
+   {
+    "name": "另一个话题",
+    "type": "topic"
+   }
+  ],
+  "imageList": [],
+  "video": {
+   "consumer": {
+    "originVideoKey": "pre_post/example"
+   },
+   "capa": {
+    "duration": 14
+   },
+   "media": {
+    "video": {
+     "duration": 15
+    },
+    "stream": {
+     "EF4": [
+      {
+       "width": 720,
+       "height": 1280,
+       "avgBitrate": 3042082,
+       "audioCodec": "aac",
+       "duration": 14200,
+       "size": 5399696,
+       "format": "mp4",
+       "videoCodec": "EF4",
+       "qualityType": "HD",
+       "masterUrl": "http://cdn1.example.invalid/stream/EF4_0.mp4",
+       "backupUrls": [
+        "http://cdn2.example.invalid/stream/EF4_0.mp4"
+       ]
+      }
+     ],
+     "EF6": [],
+     "EF5": [],
+     "EF7": []
+    }
+   }
+  }
+ },
+ "comments": {
+  "list": [
+   {
+    "id": "6ad86036000000000b01ed9b",
+    "noteId": "6ad5e1fd00000000280278e3",
+    "content": "示例评论1",
+    "likeCount": "0",
+    "createTime": 1792565302000,
+    "userInfo": {
+     "userId": "5f00000000000000000000b0",
+     "nickname": "评论者1"
+    },
+    "subCommentCount": "1",
+    "subComments": []
+   },
+   {
+    "id": "6ad6f18d000000000100a0b6",
+    "noteId": "6ad5e1fd00000000280278e3",
+    "content": "示例评论2",
+    "likeCount": "1",
+    "createTime": 1792471437000,
+    "userInfo": {
+     "userId": "5f00000000000000000000b1",
+     "nickname": "评论者2"
+    },
+    "subCommentCount": "3",
+    "subComments": []
+   },
+   {
+    "id": "6ad6f9a5000000000b01c296",
+    "noteId": "6ad5e1fd00000000280278e3",
+    "content": "示例评论3",
+    "likeCount": "0",
+    "createTime": 1792473510000,
+    "userInfo": {
+     "userId": "5f00000000000000000000b2",
+     "nickname": "评论者3"
+    },
+    "subCommentCount": "2",
+    "subComments": []
+   }
+  ],
+  "cursor": "6ad71f810000000012031728",
+  "hasMore": true
+ }
+}

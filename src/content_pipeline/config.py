@@ -45,6 +45,12 @@ class Douyin:
 
 
 @dataclass(frozen=True)
+class Browser:
+    path: str = ""  # 用哪个浏览器。留空：依次找ego lite、Chrome、Chromium、Edge
+    headless: bool = False  # 不显示窗口。不建议：更容易被认出是程序在操作，也没法手动过验证
+
+
+@dataclass(frozen=True)
 class TopicConfig:
     description: str = ""
     include: tuple[str, ...] = ()
@@ -59,6 +65,7 @@ class Config:
     transcribe: Transcribe = field(default_factory=Transcribe)
     llm: LLM = field(default_factory=LLM)
     douyin: Douyin = field(default_factory=Douyin)
+    browser: Browser = field(default_factory=Browser)
     topics: dict[str, TopicConfig] = field(default_factory=dict)
 
     @property
@@ -76,6 +83,10 @@ class Config:
     @property
     def cookies_dir(self) -> Path:
         return self.data_dir / "cookies"
+
+    def profile_dir(self, platform: str) -> Path:
+        """给某个平台专用的浏览器资料目录。登录状态在里面，和日常用的浏览器互不相干。"""
+        return self.data_dir / "browser" / platform
 
     @property
     def export_dir(self) -> Path:
@@ -109,6 +120,7 @@ def load(path: Path | None = None) -> Config:
         transcribe=_section(Transcribe, raw, "transcribe", path),
         llm=_section(LLM, raw, "llm", path),
         douyin=_section(Douyin, raw, "douyin", path),
+        browser=_section(Browser, raw, "browser", path),
         topics=_topics(raw, path),
     )
 
