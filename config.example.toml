@@ -38,6 +38,11 @@ api_url = "http://127.0.0.1:5555"
 # TikTokDownloader目录下的Volume/Log。强烈建议填：不填就分不清「被风控」「要登录」「作品已删除」。
 log_dir = ""
 
+[browser]
+# 小红书要开一个真实的浏览器窗口来采，登录状态存在数据目录的browser/下，和你平时用的浏览器无关。
+path = ""          # 留空：依次找ego lite、Chrome、Chromium、Edge
+headless = false   # 不显示窗口。不建议开：更容易被认出，也没法手动过验证
+
 # 可选：给某个主题补充说明。不写也能跑，写了判得更准，也能让更多视频不经大模型就有结论。
 # [topics."考研数学"]
 # description = "硕士研究生入学考试数学一、二、三的复习规划、知识点讲解、真题解析"

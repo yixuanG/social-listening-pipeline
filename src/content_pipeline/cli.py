@@ -98,7 +98,7 @@ def cmd_collect(cfg: config_mod.Config, args: argparse.Namespace) -> int:
     if not (args.creator or args.topic or args.video):
         print("至少给一个：--creator、--topic、--video", file=sys.stderr)
         return 2
-    if args.platform not in ("bilibili", "douyin"):
+    if args.platform not in ("bilibili", "douyin", "xiaohongshu"):
         print(f"{args.platform}还没实现", file=sys.stderr)
         return 2
 
@@ -112,6 +112,8 @@ def cmd_collect(cfg: config_mod.Config, args: argparse.Namespace) -> int:
         return 2
 
     runner.reset_stop()  # 同一个进程里上一次采集留下的停止记号不带到这一次
+    opened = None  # 这次采集开的浏览器窗口（只有小红书用）
+    soft: tuple[type[Exception], ...] = ()
     throttle = Throttle(cfg.limits.delay_min_seconds, cfg.limits.delay_max_seconds)
     if args.platform == "douyin":
         from pathlib import Path
@@ -134,6 +136,8 @@ def cmd_collect(cfg: config_mod.Config, args: argparse.Namespace) -> int:
         except Exception as e:  # noqa: BLE001 连不上、回应读不了：没法开始
             print(e, file=sys.stderr)
             return 2
+    elif args.platform == "xiaohongshu":
+        collector = None  # 要先开浏览器，放到下面和采集一起做，保证怎么退出都会把窗口关掉
     else:
         from .platforms.bilibili.client import Client
         from .platforms.bilibili.collector import BilibiliCollector
@@ -146,6 +150,22 @@ def cmd_collect(cfg: config_mod.Config, args: argparse.Namespace) -> int:
     previous = install_stop_handlers()
 
     try:
+        if args.platform == "xiaohongshu":
+            from . import browser as browser_mod
+            from .platforms.xiaohongshu import collector as xhs_collector
+            from .platforms.xiaohongshu.collector import XiaohongshuCollector
+
+            # 找视频这一步出的错（列表没取全、浏览器窗口被关掉）：说清楚，不甩一屏报错
+            soft = (browser_mod.BrowserError, xhs_collector.CollectError)
+            try:
+                opened = browser_mod.launch(
+                    browser_mod.find_browser(cfg.browser.path), cfg.profile_dir("xiaohongshu"),
+                    headless=cfg.browser.headless, track="/api/sns/web/",
+                )
+            except Exception as e:  # noqa: BLE001 浏览器没装、起不来：没法开始
+                print(e, file=sys.stderr)
+                return 2
+            collector = XiaohongshuCollector(opened.page, throttle)
         conn = _open(cfg)
         s = pipeline.collect(
             conn, cfg, collector, throttle,
@@ -155,8 +175,13 @@ def cmd_collect(cfg: config_mod.Config, args: argparse.Namespace) -> int:
     except KeyboardInterrupt:
         print("\n已中断。再次运行同一条命令会从断点继续。", file=sys.stderr)
         return 130
+    except soft as e:
+        print(f"采集没有完成：{e}", file=sys.stderr)
+        return 1
     finally:
         restore_handlers(previous)
+        if opened is not None:
+            opened.close()
     print(
         f"\n本次任务编号{s.run_id}：找到{s.found}条，新采{s.new_videos}条，以前采过{s.already_had}条，"
         f"有字幕{s.with_subtitle}条，评论{s.comments}条，音频{s.audio}个，"
@@ -166,6 +191,44 @@ def cmd_collect(cfg: config_mod.Config, args: argparse.Namespace) -> int:
         print(f"提前停止：{s.stopped_reason}")
         return 3
     return 1 if s.failed else 0
+
+
+def cmd_login(cfg: config_mod.Config, args: argparse.Namespace) -> int:
+    """开一个浏览器窗口让使用者登录。登录状态留在这个平台专用的资料目录里。"""
+    from . import browser as browser_mod
+    from .platforms import xiaohongshu
+    from .platforms.xiaohongshu.collector import XiaohongshuCollector
+    from .throttle import Throttle
+
+    if args.platform != "xiaohongshu":
+        print(f"{args.platform}不用这个办法登录，见README。", file=sys.stderr)
+        return 2
+    try:
+        opened = browser_mod.launch(
+            browser_mod.find_browser(cfg.browser.path), cfg.profile_dir("xiaohongshu"),
+            track="/api/sns/web/",
+        )
+    except Exception as e:  # noqa: BLE001
+        print(e, file=sys.stderr)
+        return 2
+    try:
+        opened.page.goto(f"{xiaohongshu.HOME}/explore")
+        print("浏览器窗口已打开。请在里面用小号登录小红书（建议扫码）。")
+        print("如果浏览器先弹出自己的欢迎页，先把它点完。登录好之后回到这里按回车。")
+        input()
+        # 和采集时用同一套办法判断登录了没有
+        checker = XiaohongshuCollector(opened.page, Throttle(0, 0))
+        checker.start()
+        print("已登录。" if checker.logged_in else "还没有登录上。可以再运行一次这条命令。")
+        return 0 if checker.logged_in else 1
+    except KeyboardInterrupt:
+        print("\n已取消。", file=sys.stderr)
+        return 130
+    except Exception as e:  # noqa: BLE001 窗口被关掉、被要求验证等：说清楚，不甩一屏报错
+        print(f"没有完成：{e}", file=sys.stderr)
+        return 1
+    finally:
+        opened.close()
 
 
 def cmd_transcribe(cfg: config_mod.Config, args: argparse.Namespace) -> int:
@@ -280,6 +343,10 @@ def main(argv: list[str] | None = None) -> int:
         help="信息、字幕、评论重新取一遍（比如上次没登录，这次登录了）。音频不重下",
     )
     p.set_defaults(func=cmd_collect)
+
+    p = sub.add_parser("login", help="开浏览器窗口登录（小红书用）")
+    p.add_argument("platform", choices=PLATFORMS)
+    p.set_defaults(func=cmd_login)
 
     p = sub.add_parser("transcribe", help="把有音频、还没有逐字稿的视频转成文字")
     p.add_argument("--limit", type=_positive_int, help="这次最多转多少条")
