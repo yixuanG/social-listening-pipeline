@@ -40,13 +40,14 @@ def cmd_export(cfg: config_mod.Config, args: argparse.Namespace) -> int:
     return 0
 
 
-def on_sigterm(signum, frame) -> None:
-    """被kill（SIGTERM）时按Ctrl-C同样处理，这样正在跑的外部程序会被一并终止。
+def on_stop_signal(signum, frame) -> None:
+    """Ctrl-C或kill：终止正在跑的外部程序，并让采集在下一个安全的位置退出。
 
-    只响应第一次：清理进行到一半时再来一个信号，不能把清理打断。
+    这里不直接抛异常，可以重复触发。详见runner.request_stop。
     """
-    signal.signal(signal.SIGTERM, signal.SIG_IGN)
-    raise KeyboardInterrupt
+    from . import runner
+
+    runner.request_stop()
 
 
 def cmd_collect(cfg: config_mod.Config, args: argparse.Namespace) -> int:
@@ -80,14 +81,19 @@ def cmd_collect(cfg: config_mod.Config, args: argparse.Namespace) -> int:
     if not client.logged_in:
         print("没有登录信息：只能采指定的单条视频，取不到字幕，评论最多3条。")
 
-    signal.signal(signal.SIGTERM, on_sigterm)
+    signal.signal(signal.SIGTERM, on_stop_signal)
+    signal.signal(signal.SIGINT, on_stop_signal)
 
     conn = _open(cfg)
-    s = pipeline.collect(
-        conn, cfg, collector, throttle,
-        creator=args.creator or "", topic=args.topic or "",
-        videos=args.video, limit=args.limit, refresh=args.refresh,
-    )
+    try:
+        s = pipeline.collect(
+            conn, cfg, collector, throttle,
+            creator=args.creator or "", topic=args.topic or "",
+            videos=args.video, limit=args.limit, refresh=args.refresh,
+        )
+    except KeyboardInterrupt:
+        print("\n已中断。再次运行同一条命令会从断点继续。", file=sys.stderr)
+        return 130
     print(
         f"\n本次任务编号{s.run_id}：找到{s.found}条，新采{s.new_videos}条，以前采过{s.already_had}条，"
         f"有字幕{s.with_subtitle}条，评论{s.comments}条，音频{s.audio}个，"
