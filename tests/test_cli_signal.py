@@ -6,6 +6,8 @@ import subprocess
 import sys
 import time
 
+import pytest
+
 
 def test_sigterm_to_real_cli_stops_ytdlp(tmp_path):
     pidfile = tmp_path / "ytdlp.pid"
@@ -53,3 +55,57 @@ def test_sigterm_to_real_cli_stops_ytdlp(tmp_path):
     finally:
         if cli.poll() is None:
             cli.kill()
+
+
+def test_second_sigterm_is_ignored_once_cleanup_has_started():
+    from content_pipeline import cli
+
+    before = signal.getsignal(signal.SIGTERM)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            cli.on_sigterm(signal.SIGTERM, None)
+        assert signal.getsignal(signal.SIGTERM) == signal.SIG_IGN
+    finally:
+        signal.signal(signal.SIGTERM, before)
+
+
+def test_signal_arriving_right_after_child_starts_still_cleans_it_up(monkeypatch):
+    """信号正好落在「子进程刚起来、还没记下来」的那一刻，子进程也必须被终止。"""
+    import subprocess as sp
+
+    from content_pipeline import runner
+
+    started = []
+    real = sp.Popen
+
+    class PopenThenSignal(real):
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            started.append(self.pid)
+            os.kill(os.getpid(), signal.SIGTERM)  # 子进程已起来，调用方还没拿到它
+
+    def term(signum, frame):
+        raise KeyboardInterrupt
+
+    before = signal.signal(signal.SIGTERM, term)
+    monkeypatch.setattr(runner.subprocess, "Popen", PopenThenSignal)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            runner.run([sys.executable, "-c", "import time; time.sleep(60)"], timeout=120)
+    finally:
+        signal.signal(signal.SIGTERM, before)
+    time.sleep(0.3)
+    assert started
+    with pytest.raises(ProcessLookupError):
+        os.kill(started[0], 0)
+
+
+def test_child_does_not_inherit_blocked_signals():
+    from content_pipeline import runner
+
+    code = (
+        "import signal\n"
+        "m = signal.pthread_sigmask(signal.SIG_BLOCK, [])\n"
+        "print(int(signal.SIGTERM in m or signal.SIGINT in m))\n"
+    )
+    assert runner.run([sys.executable, "-c", code]).stdout.strip() == "0"

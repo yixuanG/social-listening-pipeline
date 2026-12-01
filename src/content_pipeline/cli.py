@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import signal
 import sys
 
 from . import config as config_mod
@@ -39,9 +40,17 @@ def cmd_export(cfg: config_mod.Config, args: argparse.Namespace) -> int:
     return 0
 
 
+def on_sigterm(signum, frame) -> None:
+    """被kill（SIGTERM）时按Ctrl-C同样处理，这样正在跑的外部程序会被一并终止。
+
+    只响应第一次：清理进行到一半时再来一个信号，不能把清理打断。
+    """
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    raise KeyboardInterrupt
+
+
 def cmd_collect(cfg: config_mod.Config, args: argparse.Namespace) -> int:
     import fcntl
-    import signal
 
     from . import pipeline
     from .throttle import Throttle
@@ -71,13 +80,7 @@ def cmd_collect(cfg: config_mod.Config, args: argparse.Namespace) -> int:
     if not client.logged_in:
         print("没有登录信息：只能采指定的单条视频，取不到字幕，评论最多3条。")
 
-    # 被kill（SIGTERM）时按Ctrl-C同样处理，这样正在跑的外部程序会被一并终止
-    def _terminate(signum, frame):
-        # 只响应第一次：清理进行到一半时再来一个信号，不能把清理打断
-        signal.signal(signal.SIGTERM, signal.SIG_IGN)
-        raise KeyboardInterrupt
-
-    signal.signal(signal.SIGTERM, _terminate)
+    signal.signal(signal.SIGTERM, on_sigterm)
 
     conn = _open(cfg)
     s = pipeline.collect(
