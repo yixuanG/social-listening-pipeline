@@ -1,12 +1,13 @@
 import pytest
 
-from content_pipeline import config
+from social_listening_pipeline import config
 
 
 def test_loads_example_config(tmp_path):
     text = (config.REPO_ROOT / "config.example.toml").read_text(encoding="utf-8")
     p = tmp_path / "config.toml"
-    p.write_text(text.replace("~/content-pipeline-data", str(tmp_path / "d")), encoding="utf-8")
+    text = text.replace("~/social-listening-pipeline-data", str(tmp_path / "d"))
+    p.write_text(text, encoding="utf-8")
     cfg = config.load(p)
     assert cfg.limits.comments_top_n == 50
     assert cfg.limits.keep_video is False

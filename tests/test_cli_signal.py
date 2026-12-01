@@ -27,11 +27,11 @@ def test_sigterm_to_real_cli_stops_ytdlp(tmp_path):
         "delay_max_seconds = 0\n"
     )
     env = os.environ | {
-        "CONTENT_PIPELINE_CONFIG": str(cfg),
+        "SOCIAL_LISTENING_PIPELINE_CONFIG": str(cfg),
         "PATH": f"{bindir}{os.pathsep}{os.environ['PATH']}",
     }
     cli = subprocess.Popen(
-        [sys.executable, "-m", "content_pipeline.cli", "collect", "bilibili",
+        [sys.executable, "-m", "social_listening_pipeline.cli", "collect", "bilibili",
          "--video", "https://www.bilibili.com/video/BV13x41117TL"],
         env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
@@ -64,7 +64,7 @@ def test_stop_request_between_start_and_registration_still_kills_child(monkeypat
     """
     import subprocess as sp
 
-    from content_pipeline import runner
+    from social_listening_pipeline import runner
 
     started = []
     real = sp.Popen
@@ -90,7 +90,7 @@ def test_stop_request_between_start_and_registration_still_kills_child(monkeypat
 def test_stop_request_from_another_thread_while_running(tmp_path):
     import threading
 
-    from content_pipeline import runner
+    from social_listening_pipeline import runner
 
     threading.Timer(0.5, runner.request_stop).start()
     start = time.monotonic()
@@ -100,7 +100,7 @@ def test_stop_request_from_another_thread_while_running(tmp_path):
 
 
 def test_stop_request_is_repeatable_and_blocks_new_runs():
-    from content_pipeline import runner
+    from social_listening_pipeline import runner
 
     runner.request_stop()
     runner.request_stop()
@@ -111,7 +111,7 @@ def test_stop_request_is_repeatable_and_blocks_new_runs():
 
 
 def test_handler_does_not_raise():
-    from content_pipeline import cli, runner
+    from social_listening_pipeline import cli, runner
 
     cli.on_stop_signal(signal.SIGTERM, None)  # 不抛异常
     cli.on_stop_signal(signal.SIGTERM, None)
@@ -122,7 +122,7 @@ def test_handler_does_not_raise():
 
 
 def test_both_signals_are_routed_to_stop_request_and_restored_afterwards():
-    from content_pipeline import cli
+    from social_listening_pipeline import cli
 
     before = {sig: signal.getsignal(sig) for sig in cli.STOP_SIGNALS}
     previous = cli.install_stop_handlers()
@@ -138,7 +138,7 @@ def test_real_signal_during_interruptible_sleep_does_not_hang():
     """真实信号正好打断等待：处理函数不能把自己卡死。"""
     import threading
 
-    from content_pipeline import cli, runner
+    from social_listening_pipeline import cli, runner
 
     previous = cli.install_stop_handlers()
     try:
@@ -154,7 +154,7 @@ def test_real_signal_during_interruptible_sleep_does_not_hang():
 
 
 def test_two_real_signals_in_a_row_do_not_hang():
-    from content_pipeline import cli, runner
+    from social_listening_pipeline import cli, runner
 
     previous = cli.install_stop_handlers()
     try:
@@ -167,14 +167,14 @@ def test_two_real_signals_in_a_row_do_not_hang():
 
 
 def test_stop_does_not_leak_into_the_next_collect_in_same_process(tmp_path, monkeypatch):
-    from content_pipeline import cli, runner
+    from social_listening_pipeline import cli, runner
 
     cfg = tmp_path / "config.toml"
     cfg.write_text(f'data_dir = "{tmp_path / "data"}"\n')
-    monkeypatch.setenv("CONTENT_PIPELINE_CONFIG", str(cfg))
+    monkeypatch.setenv("SOCIAL_LISTENING_PIPELINE_CONFIG", str(cfg))
     seen = []
     monkeypatch.setattr(
-        "content_pipeline.pipeline.collect",
+        "social_listening_pipeline.pipeline.collect",
         lambda *a, **k: seen.append(runner.stop_requested()) or _Summary(),
     )
     runner.request_stop()  # 上一次采集被中断后留下的记号
@@ -191,11 +191,11 @@ class _Summary:
 
 
 def test_handlers_are_restored_even_when_opening_the_database_fails(tmp_path, monkeypatch):
-    from content_pipeline import cli
+    from social_listening_pipeline import cli
 
     cfg = tmp_path / "config.toml"
     cfg.write_text(f'data_dir = "{tmp_path / "data"}"\n')
-    monkeypatch.setenv("CONTENT_PIPELINE_CONFIG", str(cfg))
+    monkeypatch.setenv("SOCIAL_LISTENING_PIPELINE_CONFIG", str(cfg))
 
     def boom(cfg_):
         raise RuntimeError("库打不开")

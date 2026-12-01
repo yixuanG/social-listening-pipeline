@@ -4,11 +4,11 @@ from pathlib import Path
 
 import pytest
 
-from content_pipeline import db, media, pipeline
-from content_pipeline.config import Config
-from content_pipeline.errors import ItemUnavailable, LoginRequired, RiskControl
-from content_pipeline.models import Comment, Video
-from content_pipeline.throttle import Throttle
+from social_listening_pipeline import db, media, pipeline
+from social_listening_pipeline.config import Config
+from social_listening_pipeline.errors import ItemUnavailable, LoginRequired, RiskControl
+from social_listening_pipeline.models import Comment, Video
+from social_listening_pipeline.throttle import Throttle
 
 
 class Fake:
@@ -225,7 +225,7 @@ def test_audio_already_on_disk_is_registered_without_downloading(conn, cfg):
 
 
 def test_keep_video_moves_original_to_a_known_place(conn, tmp_path, cfg):
-    from content_pipeline.config import Limits
+    from social_listening_pipeline.config import Limits
 
     keep = Config(data_dir=cfg.data_dir, limits=Limits(keep_video=True))
     run(conn, keep, Fake(), videos=["BV1"])
@@ -298,7 +298,7 @@ def test_anonymous_comment_refusal_does_not_stop_other_work(conn, cfg):
 
 
 def test_existing_transcript_means_no_audio_download_on_refresh(conn, cfg):
-    from content_pipeline.models import Transcript
+    from social_listening_pipeline.models import Transcript
 
     first = Fake(fail={("audio", "BV1"): RuntimeError("567")})
     run(conn, cfg, first, videos=["BV1"])  # 音频失败过
@@ -310,7 +310,7 @@ def test_existing_transcript_means_no_audio_download_on_refresh(conn, cfg):
 
 
 def test_platform_subtitle_does_not_overwrite_existing_transcript(conn, cfg):
-    from content_pipeline.models import Transcript
+    from social_listening_pipeline.models import Transcript
 
     run(conn, cfg, Fake(), videos=["BV1"])
     db.save_transcript(conn, Transcript("bilibili", "BV1", "人工校对稿", "external"))
@@ -327,7 +327,7 @@ def test_refresh_retries_a_link_that_was_skipped_before(conn, cfg):
 
 
 def test_keep_video_original_survives_a_failed_conversion(conn, cfg, monkeypatch):
-    from content_pipeline.config import Limits
+    from social_listening_pipeline.config import Limits
 
     def broken(src, dst, delete_source=True):
         raise media.MediaError("转码失败")
@@ -343,7 +343,7 @@ def test_keep_video_original_survives_a_failed_conversion(conn, cfg, monkeypatch
 
 
 def test_transcript_added_between_runs_cancels_pending_audio(conn, cfg):
-    from content_pipeline.models import Transcript
+    from social_listening_pipeline.models import Transcript
 
     run(conn, cfg, Fake(fail={("audio", "BV1"): RuntimeError("失败")}), videos=["BV1"])
     db.save_transcript(conn, Transcript("bilibili", "BV1", "人工稿", "external"))
@@ -357,7 +357,7 @@ def test_transcript_added_between_runs_cancels_pending_audio(conn, cfg):
 
 def test_step_finished_after_stop_request_is_not_recorded_as_done(conn, cfg):
     """评论取回来的时候已经收到了停止请求：不写库、不记完成，下次重取。"""
-    from content_pipeline import runner
+    from social_listening_pipeline import runner
 
     class StopDuringComments(Fake):
         def comments(self, video, top_n):
@@ -372,7 +372,7 @@ def test_step_finished_after_stop_request_is_not_recorded_as_done(conn, cfg):
 
 
 def test_error_after_stop_request_is_not_recorded_as_failed(conn, cfg):
-    from content_pipeline import runner
+    from social_listening_pipeline import runner
 
     class FailAfterStop(Fake):
         def comments(self, video, top_n):
@@ -387,7 +387,7 @@ def test_error_after_stop_request_is_not_recorded_as_failed(conn, cfg):
 
 
 def test_metadata_fetched_after_stop_request_is_not_written(conn, cfg):
-    from content_pipeline import runner
+    from social_listening_pipeline import runner
 
     class StopDuringFetch(Fake):
         def fetch(self, ref):

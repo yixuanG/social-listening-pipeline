@@ -3,13 +3,13 @@ from pathlib import Path
 
 import pytest
 
-from content_pipeline import runner
-from content_pipeline.errors import ItemUnavailable, RiskControl
-from content_pipeline.platforms import bilibili
-from content_pipeline.platforms.bilibili import client as client_mod
-from content_pipeline.platforms.bilibili.client import Client, CollectError, LoginRequired
-from content_pipeline.platforms.bilibili.collector import BilibiliCollector
-from content_pipeline.throttle import Throttle
+from social_listening_pipeline import runner
+from social_listening_pipeline.errors import ItemUnavailable, RiskControl
+from social_listening_pipeline.platforms import bilibili
+from social_listening_pipeline.platforms.bilibili import client as client_mod
+from social_listening_pipeline.platforms.bilibili.client import Client, CollectError, LoginRequired
+from social_listening_pipeline.platforms.bilibili.collector import BilibiliCollector
+from social_listening_pipeline.throttle import Throttle
 
 FIX = Path(__file__).parent / "fixtures" / "bilibili"
 
@@ -338,7 +338,7 @@ def test_not_logged_in_code_means_login_lost(tmp_path):
 
 
 def test_canonical_url_only_looks_at_the_video_path():
-    from content_pipeline.platforms.bilibili.collector import _canonical
+    from social_listening_pipeline.platforms.bilibili.collector import _canonical
 
     assert _canonical("http://www.bilibili.com/video/av123") == (
         "https://www.bilibili.com/video/av123/"
@@ -361,7 +361,7 @@ def test_slow_drip_response_can_be_abandoned_on_stop(tmp_path):
     import http.server
     import threading
 
-    from content_pipeline import runner
+    from social_listening_pipeline import runner
 
     class H(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
@@ -445,7 +445,7 @@ def test_stop_during_one_byte_drip_returns_at_once(tmp_path):
     import threading
     import time
 
-    from content_pipeline import runner
+    from social_listening_pipeline import runner
 
     def drip(h):
         h.send_response(200)

@@ -1,9 +1,9 @@
-# 复制到 ~/.config/content-pipeline/config.toml 后按自己的环境修改。
-# 也可以用环境变量 CONTENT_PIPELINE_CONFIG 指向别的位置。
+# 复制到 ~/.config/social-listening-pipeline/config.toml 后按自己的环境修改。
+# 也可以用环境变量 SOCIAL_LISTENING_PIPELINE_CONFIG 指向别的位置。
 # 这份文件不含任何真实地址或账号；你自己的那份不要提交进仓库。
 
 # 库文件、音频、导出结果、登录信息都放在这里。必须在仓库目录之外。
-data_dir = "~/content-pipeline-data"
+data_dir = "~/social-listening-pipeline-data"
 
 [limits]
 comments_top_n = 50      # 每条视频抓热度最高的前多少条评论

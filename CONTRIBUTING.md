@@ -31,7 +31,7 @@ uv run python scripts/check_no_data.py
 
 ## 认领一个平台要交付什么
 
-每个平台在`src/content_pipeline/platforms/`下有自己的目录，互不依赖。
+每个平台在`src/social_listening_pipeline/platforms/`下有自己的目录，互不依赖。
 
 | 交付物 | 说明 |
 |---|---|

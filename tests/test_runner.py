@@ -3,7 +3,7 @@
 import sys
 import time
 
-from content_pipeline import runner
+from social_listening_pipeline import runner
 
 PY = sys.executable
 

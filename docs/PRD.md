@@ -144,8 +144,8 @@ WorkBuddy这条路有两件事要在对比试验里验证：
 
 | 事项 | 决定 |
 |---|---|
-| 代码仓库 | `/Users/mac/Developer/content-pipeline`，GitHub个人账号下，私有 |
-| 数据目录 | `/Users/mac/Developer/content-pipeline-data`，不进仓库 |
+| 代码仓库 | `/Users/mac/Developer/social-listening-pipeline`，GitHub个人账号下，私有 |
+| 数据目录 | `/Users/mac/Developer/social-listening-pipeline-data`，不进仓库 |
 | 抖音、小红书账号 | 用小号 |
 | 原视频 | 转完音频就删 |
 | 评论 | 每条视频热度前50条 |

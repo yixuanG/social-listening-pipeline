@@ -1,9 +1,9 @@
 # 改到哪块，自动请哪块的负责人来看。同事加入后把各平台改成对应的人。
 *                                        @yixuanG
-/src/content_pipeline/models.py          @yixuanG
-/src/content_pipeline/db.py              @yixuanG
-/src/content_pipeline/platforms/bilibili/     @yixuanG
-/src/content_pipeline/platforms/douyin/       @yixuanG
-/src/content_pipeline/platforms/xiaohongshu/  @yixuanG
-/src/content_pipeline/platforms/channels/     @yixuanG
-/src/content_pipeline/transcribe/        @yixuanG
+/src/social_listening_pipeline/models.py          @yixuanG
+/src/social_listening_pipeline/db.py              @yixuanG
+/src/social_listening_pipeline/platforms/bilibili/     @yixuanG
+/src/social_listening_pipeline/platforms/douyin/       @yixuanG
+/src/social_listening_pipeline/platforms/xiaohongshu/  @yixuanG
+/src/social_listening_pipeline/platforms/channels/     @yixuanG
+/src/social_listening_pipeline/transcribe/        @yixuanG

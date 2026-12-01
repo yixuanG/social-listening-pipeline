@@ -2,10 +2,10 @@
 
 import pytest
 
-from content_pipeline import cli, db, local_import, media, pipeline
-from content_pipeline.config import Config
-from content_pipeline.local_import import BadImport, LocalCollector
-from content_pipeline.throttle import Throttle
+from social_listening_pipeline import cli, db, local_import, media, pipeline
+from social_listening_pipeline.config import Config
+from social_listening_pipeline.local_import import BadImport, LocalCollector
+from social_listening_pipeline.throttle import Throttle
 
 
 @pytest.fixture
@@ -115,7 +115,7 @@ def test_bad_manifest_names_the_line_and_imports_nothing(
     # 走命令也一样：前面几行再正常，也一条都不导入
     config = tmp_path / "config.toml"
     config.write_text(f'data_dir = "{tmp_path / "data"}"\n', encoding="utf-8")
-    monkeypatch.setenv("CONTENT_PIPELINE_CONFIG", str(config))
+    monkeypatch.setenv("SOCIAL_LISTENING_PIPELINE_CONFIG", str(config))
     assert cli.main(["import", str(folder)]) == 2
     assert db.counts(conn)["videos"] == 0 and word.split("：")[-1][:4] in capsys.readouterr().err
 
@@ -165,7 +165,7 @@ def test_data_folder_itself_cannot_be_imported(conn, cfg, tmp_path, monkeypatch,
     (data / "audio" / "channels" / "x.mp3").write_bytes(b"x")
     config = tmp_path / "config.toml"
     config.write_text(f'data_dir = "{data}"\n', encoding="utf-8")
-    monkeypatch.setenv("CONTENT_PIPELINE_CONFIG", str(config))
+    monkeypatch.setenv("SOCIAL_LISTENING_PIPELINE_CONFIG", str(config))
     for target in (data, data / "audio", tmp_path):
         assert cli.main(["import", str(target)]) == 2
     assert "数据目录" in capsys.readouterr().err and db.counts(conn)["videos"] == 0
@@ -177,7 +177,7 @@ def test_import_waits_its_turn_when_a_collect_is_running(conn, cfg, folder, tmp_
     data = tmp_path / "data"
     config = tmp_path / "config.toml"
     config.write_text(f'data_dir = "{data}"\n', encoding="utf-8")
-    monkeypatch.setenv("CONTENT_PIPELINE_CONFIG", str(config))
+    monkeypatch.setenv("SOCIAL_LISTENING_PIPELINE_CONFIG", str(config))
     with (data / "collect.lock").open("w") as held:
         fcntl.flock(held, fcntl.LOCK_EX)
         assert cli.main(["import", str(folder)]) == 2
@@ -188,7 +188,7 @@ def test_source_file_gone_before_audio_step_is_skipped_not_fatal(conn, cfg, fold
     c = LocalCollector(folder, "channels")
     video = c.fetch(str((folder / "第一条.mp4").resolve())).video
     (folder / "第一条.mp4").unlink()
-    from content_pipeline.errors import ItemUnavailable
+    from social_listening_pipeline.errors import ItemUnavailable
 
     with pytest.raises(ItemUnavailable, match="不在了"):
         c.audio(video, cfg.tmp_dir)
@@ -204,7 +204,7 @@ def test_command_reports_and_handles_an_empty_or_missing_folder(
 ):
     config = tmp_path / "config.toml"
     config.write_text(f'data_dir = "{tmp_path / "data"}"\n', encoding="utf-8")
-    monkeypatch.setenv("CONTENT_PIPELINE_CONFIG", str(config))
+    monkeypatch.setenv("SOCIAL_LISTENING_PIPELINE_CONFIG", str(config))
     assert cli.main(["import", str(folder), "--creator", "老王"]) == 0
     out = capsys.readouterr().out
     assert "文件2个，新登记2条" in out and "cpipe transcribe" in out

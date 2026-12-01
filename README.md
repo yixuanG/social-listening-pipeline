@@ -1,4 +1,4 @@
-# content-pipeline
+# social-listening-pipeline
 
 给一个博主或一个主题，把B站、抖音、小红书、视频号上对应的视频收成一个本地资料库：每条视频有基本信息、口播逐字稿、热门评论，可以导出成表格和Markdown。
 
@@ -21,10 +21,10 @@
 需要Python 3.11以上和[uv](https://docs.astral.sh/uv/)。
 
 ```bash
-git clone <仓库地址> && cd content-pipeline
+git clone <仓库地址> && cd social-listening-pipeline
 uv sync
-mkdir -p ~/.config/content-pipeline
-cp config.example.toml ~/.config/content-pipeline/config.toml   # 然后按自己的环境修改
+mkdir -p ~/.config/social-listening-pipeline
+cp config.example.toml ~/.config/social-listening-pipeline/config.toml   # 然后按自己的环境修改
 uv run cpipe init
 ```
 

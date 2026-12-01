@@ -7,7 +7,7 @@ import tomllib
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 
-DEFAULT_CONFIG_PATH = Path("~/.config/content-pipeline/config.toml")
+DEFAULT_CONFIG_PATH = Path("~/.config/social-listening-pipeline/config.toml")
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -98,7 +98,8 @@ class ConfigError(Exception):
 
 
 def config_path() -> Path:
-    return Path(os.environ.get("CONTENT_PIPELINE_CONFIG", DEFAULT_CONFIG_PATH)).expanduser()
+    path = os.environ.get("SOCIAL_LISTENING_PIPELINE_CONFIG", DEFAULT_CONFIG_PATH)
+    return Path(path).expanduser()
 
 
 def load(path: Path | None = None) -> Config:
