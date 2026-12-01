@@ -350,3 +350,50 @@ def test_transcript_added_between_runs_cancels_pending_audio(conn, cfg):
     again = Fake()
     run(conn, cfg, again, videos=["BV1"])  # 普通续采，不加refresh
     assert again.calls == [] and db.is_done(conn, "bilibili", "BV1", "audio")
+
+
+# ---- 以下对应换用6.2 Sol后第一轮审查指出的问题 ----
+
+
+def test_step_finished_after_stop_request_is_not_recorded_as_done(conn, cfg):
+    """评论取回来的时候已经收到了停止请求：不写库、不记完成，下次重取。"""
+    from content_pipeline import runner
+
+    class StopDuringComments(Fake):
+        def comments(self, video, top_n):
+            runner.request_stop()
+            return super().comments(video, top_n)
+
+    with pytest.raises(KeyboardInterrupt):
+        run(conn, cfg, StopDuringComments(), videos=["BV1"])
+    assert db.counts(conn)["comments"] == 0
+    assert not db.is_done(conn, "bilibili", "BV1", "comments")
+    assert db.is_done(conn, "bilibili", "BV1", "metadata")  # 之前已完成的不受影响
+
+
+def test_error_after_stop_request_is_not_recorded_as_failed(conn, cfg):
+    from content_pipeline import runner
+
+    class FailAfterStop(Fake):
+        def comments(self, video, top_n):
+            runner.request_stop()
+            raise RuntimeError("被打断造成的超时")
+
+    with pytest.raises(KeyboardInterrupt):
+        run(conn, cfg, FailAfterStop(), videos=["BV1"])
+    assert conn.execute(
+        "SELECT COUNT(*) FROM progress WHERE video_id='BV1' AND stage='comments'"
+    ).fetchone()[0] == 0
+
+
+def test_metadata_fetched_after_stop_request_is_not_written(conn, cfg):
+    from content_pipeline import runner
+
+    class StopDuringFetch(Fake):
+        def fetch(self, ref):
+            runner.request_stop()
+            return super().fetch(ref)
+
+    with pytest.raises(KeyboardInterrupt):
+        run(conn, cfg, StopDuringFetch(), videos=["BV1"])
+    assert db.counts(conn)["videos"] == 0

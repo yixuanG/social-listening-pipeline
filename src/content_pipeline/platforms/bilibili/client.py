@@ -6,6 +6,7 @@ import http.cookiejar
 import json
 import shutil
 import tempfile
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -39,6 +40,7 @@ UNAVAILABLE_MARKERS = (
     "purchase the course",
     "No valid video URL found",
 )
+MAX_RESPONSE_SECONDS = 60
 LOGIN_LOST_MARKER = "Subtitles are only available when logged in"
 
 # 评论接口的返回码
@@ -150,8 +152,20 @@ class Client:
             url, headers={"User-Agent": USER_AGENT, "Referer": "https://www.bilibili.com/"}
         )
         try:
+            deadline = time.monotonic() + MAX_RESPONSE_SECONDS
+            chunks: list[bytes] = []
             with opener.open(req, timeout=timeout) as resp:
-                body = resp.read().decode("utf-8", errors="replace")
+                # 一小块一小块读：既能在收到停止请求时马上放手，
+                # 也给整个响应设了总时限（单次读取的超时管不住慢慢滴数据的情况）
+                while True:
+                    runner.check_stop()
+                    if time.monotonic() > deadline:
+                        raise CollectError(f"响应超过{MAX_RESPONSE_SECONDS}秒还没收完")
+                    chunk = resp.read(16384)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+            body = b"".join(chunks).decode("utf-8", errors="replace")
         except urllib.error.HTTPError as e:
             if e.code in (401, 403, 412, 429):
                 raise RiskControl(f"B站风控：HTTP {e.code}") from e

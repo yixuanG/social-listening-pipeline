@@ -50,10 +50,23 @@ def on_stop_signal(signum, frame) -> None:
     runner.request_stop()
 
 
+STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT)
+
+
+def install_stop_handlers() -> dict:
+    """Ctrl-C和kill都走停止请求。返回原来的处理方式，用完要恢复。"""
+    return {sig: signal.signal(sig, on_stop_signal) for sig in STOP_SIGNALS}
+
+
+def restore_handlers(previous: dict) -> None:
+    for sig, handler in previous.items():
+        signal.signal(sig, handler)
+
+
 def cmd_collect(cfg: config_mod.Config, args: argparse.Namespace) -> int:
     import fcntl
 
-    from . import pipeline
+    from . import pipeline, runner
     from .throttle import Throttle
 
     if not (args.creator or args.topic or args.video):
@@ -81,8 +94,8 @@ def cmd_collect(cfg: config_mod.Config, args: argparse.Namespace) -> int:
     if not client.logged_in:
         print("没有登录信息：只能采指定的单条视频，取不到字幕，评论最多3条。")
 
-    signal.signal(signal.SIGTERM, on_stop_signal)
-    signal.signal(signal.SIGINT, on_stop_signal)
+    runner.reset_stop()  # 同一个进程里上一次采集留下的停止记号不带到这一次
+    previous = install_stop_handlers()
 
     conn = _open(cfg)
     try:
@@ -94,6 +107,8 @@ def cmd_collect(cfg: config_mod.Config, args: argparse.Namespace) -> int:
     except KeyboardInterrupt:
         print("\n已中断。再次运行同一条命令会从断点继续。", file=sys.stderr)
         return 130
+    finally:
+        restore_handlers(previous)
     print(
         f"\n本次任务编号{s.run_id}：找到{s.found}条，新采{s.new_videos}条，以前采过{s.already_had}条，"
         f"有字幕{s.with_subtitle}条，评论{s.comments}条，音频{s.audio}个，"

@@ -116,3 +116,75 @@ def test_handler_does_not_raise():
     cli.on_stop_signal(signal.SIGTERM, None)  # 不抛异常
     cli.on_stop_signal(signal.SIGTERM, None)
     assert runner.stop_requested()
+
+
+# ---- 以下对应换用6.2 Sol后第一轮审查指出的问题 ----
+
+
+def test_both_signals_are_routed_to_stop_request_and_restored_afterwards():
+    from content_pipeline import cli
+
+    before = {sig: signal.getsignal(sig) for sig in cli.STOP_SIGNALS}
+    previous = cli.install_stop_handlers()
+    try:
+        assert signal.getsignal(signal.SIGINT) is cli.on_stop_signal
+        assert signal.getsignal(signal.SIGTERM) is cli.on_stop_signal
+    finally:
+        cli.restore_handlers(previous)
+    assert {sig: signal.getsignal(sig) for sig in cli.STOP_SIGNALS} == before
+
+
+def test_real_signal_during_interruptible_sleep_does_not_hang():
+    """真实信号正好打断等待：处理函数不能把自己卡死。"""
+    import threading
+
+    from content_pipeline import cli, runner
+
+    previous = cli.install_stop_handlers()
+    try:
+        for delay in (0.05, 0.15, 0.3):
+            runner.reset_stop()
+            threading.Timer(delay, os.kill, (os.getpid(), signal.SIGINT)).start()
+            begin = time.monotonic()
+            with pytest.raises(KeyboardInterrupt):
+                runner.sleep(30)
+            assert time.monotonic() - begin < 5
+    finally:
+        cli.restore_handlers(previous)
+
+
+def test_two_real_signals_in_a_row_do_not_hang():
+    from content_pipeline import cli, runner
+
+    previous = cli.install_stop_handlers()
+    try:
+        os.kill(os.getpid(), signal.SIGTERM)
+        os.kill(os.getpid(), signal.SIGINT)
+        time.sleep(0.05)
+        assert runner.stop_requested()
+    finally:
+        cli.restore_handlers(previous)
+
+
+def test_stop_does_not_leak_into_the_next_collect_in_same_process(tmp_path, monkeypatch):
+    from content_pipeline import cli, runner
+
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(f'data_dir = "{tmp_path / "data"}"\n')
+    monkeypatch.setenv("CONTENT_PIPELINE_CONFIG", str(cfg))
+    seen = []
+    monkeypatch.setattr(
+        "content_pipeline.pipeline.collect",
+        lambda *a, **k: seen.append(runner.stop_requested()) or _Summary(),
+    )
+    runner.request_stop()  # 上一次采集被中断后留下的记号
+    before = signal.getsignal(signal.SIGINT)
+    assert cli.main(["collect", "bilibili", "--video", "BV13x41117TL"]) == 0
+    assert seen == [False]
+    assert signal.getsignal(signal.SIGINT) == before
+
+
+class _Summary:
+    run_id = 1
+    found = new_videos = already_had = with_subtitle = comments = audio = skipped = failed = 0
+    stopped_reason = ""
