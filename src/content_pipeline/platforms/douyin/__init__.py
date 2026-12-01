@@ -154,6 +154,13 @@ def normalize_comments(video_id: str, items: list[dict[str, Any]]) -> list[Comme
     return out
 
 
+def _list_at(value: Any, *keys: str) -> list:
+    """顺着几层键取一个列表；中间哪一层不是预期的形状就当没有。"""
+    for key in keys:
+        value = value.get(key) if isinstance(value, dict) else None
+    return value if isinstance(value, list) else []
+
+
 def awemes_in_search(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """搜索结果里的卡片有好几种形状，把里面的作品都取出来。"""
     out: list[dict[str, Any]] = []
@@ -165,7 +172,7 @@ def awemes_in_search(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
             found.append(item["aweme_info"])
         elif item.get("aweme_id"):
             found.append(item)
-        found += (item.get("aweme_mix_info") or {}).get("mix_items") or []
-        found += ((item.get("card_info") or {}).get("attached_info") or {}).get("aweme_list") or []
+        found += _list_at(item, "aweme_mix_info", "mix_items")
+        found += _list_at(item, "card_info", "attached_info", "aweme_list")
         out += [a for a in found if isinstance(a, dict) and a.get("aweme_id")]
     return out

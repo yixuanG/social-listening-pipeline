@@ -53,6 +53,9 @@ _HTTP_CODE = re.compile(r"Response Code:\s*(\d{3})")
 _LENGTH = re.compile(r"'content-length'\s*:\s*'(\d+)'")
 
 
+HOW_TO_LOGIN = "请按docs/抖音.md把小号的登录信息填进TikTokDownloader的配置，再重启它。"
+
+
 class CollectError(Exception):
     """没法归类的失败。记为failed，下次运行会重试。"""
 
@@ -75,8 +78,8 @@ def trouble_in(log: str, logged_in: bool) -> Exception | None:
     """
     if _forced_login(log) or any(w in log for w in LOGIN_WORDS):
         if logged_in:
-            return LoginRequired("抖音提示要登录：登录信息可能已失效，请重新导出cookies/douyin.txt")
-        return LoginRequired("抖音要求登录才能取这项内容。请把小号的登录信息放到cookies/douyin.txt")
+            return LoginRequired(f"抖音提示要登录：登录信息可能已失效。{HOW_TO_LOGIN}")
+        return LoginRequired(f"抖音要求登录才能取这项内容。{HOW_TO_LOGIN}")
     codes = set(_HTTP_CODE.findall(log))
     if codes & RISK_HTTP:
         return RiskControl(f"抖音风控：HTTP {'、'.join(sorted(codes & RISK_HTTP))}")
@@ -104,7 +107,8 @@ def classify_failure(log: str, what: str, logged_in: bool) -> Exception:
             "TikTokDownloader没有取到数据，也读不到它的日志，分不清原因。"
             "请在配置的[douyin]里填log_dir，并在TikTokDownloader里打开运行日志"
         )
-    if what == "detail" and codes == {"200"}:
+    # 「数据解析失败」说明抖音回了一个它不认识的东西，不能当成作品不存在
+    if what == "detail" and codes == {"200"} and "数据解析失败" not in log:
         sizes = [int(n) for n in _LENGTH.findall(log)]
         if sizes and max(sizes) < SMALL_REPLY_BYTES:
             return ItemUnavailable("作品不存在、已删除或不公开")
@@ -135,31 +139,28 @@ def _blocking(work: Callable[[], Any], seconds: float, what: str) -> Any:
 
 
 class Client:
-    def __init__(
-        self,
-        api_url: str,
-        cookie_file: Path | None,
-        throttle: Throttle,
-        log_dir: Path | None = None,
-    ) -> None:
+    def __init__(self, api_url: str, throttle: Throttle, log_dir: Path | None = None) -> None:
         self.api_url = api_url.rstrip("/")
         self.throttle = throttle
         self.log_dir = log_dir if log_dir and log_dir.is_dir() else None
-        self._cookie = ""
-        if cookie_file and cookie_file.exists():
-            self._cookie = " ".join(cookie_file.read_text(encoding="utf-8").split())
+        self._logged_in: bool | None = None
         self._guest = ""
-        self._settings_sent = False
 
     @property
     def logged_in(self) -> bool:
-        return "sessionid" in self._cookie
+        """TikTokDownloader自己的配置里有没有登录信息。第一次用到时问它一次。
 
-    # ---- 登录信息 ----
+        登录信息只放在它那边（它算签名、续期都用自己配置里的那一份），不经过本管线。
+        """
+        if self._logged_in is None:
+            cookie = self._request("GET", "/settings", None, 15).get("cookie")
+            text = " ".join(cookie) if isinstance(cookie, dict) else str(cookie or "")
+            self._logged_in = "sessionid" in text
+        return self._logged_in
 
-    def _cookie_for_request(self) -> str:
-        if self._cookie:
-            return self._cookie
+    # ---- 游客身份 ----
+
+    def _guest_for_request(self) -> str:
         if not self._guest:
             self._guest = self._guest_cookie()
             self.throttle.mark()
@@ -193,9 +194,12 @@ class Client:
 
     # ---- 请求本机的TikTokDownloader ----
 
-    def _post(self, path: str, body: dict[str, Any], timeout: float) -> dict[str, Any]:
+    def _request(
+        self, method: str, path: str, body: dict[str, Any] | None, timeout: float
+    ) -> dict[str, Any]:
         req = urllib.request.Request(
-            self.api_url + path, data=json.dumps(body).encode(), method="POST",
+            self.api_url + path, method=method,
+            data=None if body is None else json.dumps(body).encode(),
             headers={"Content-Type": "application/json"},
         )
 
@@ -241,14 +245,12 @@ class Client:
 
         数据为空时：评论区确实没有评论、搜索确实没结果，返回空；其余按日志分类后抛出。
         """
-        cookie = self._cookie_for_request()
-        if self._cookie and not self._settings_sent:
-            # 只在请求里带登录信息还不够：它算签名时用的是自己配置里那一份
-            self._post("/settings", {"cookie": cookie}, 30)
-            self._settings_sent = True
+        payload = {**body, "source": True}
+        if not self.logged_in:
+            payload["cookie"] = self._guest_for_request()
         before = self._log_sizes()
         try:
-            reply = self._post(path, {**body, "cookie": cookie, "source": True}, timeout)
+            reply = self._request("POST", path, payload, timeout)
         finally:
             self.throttle.mark()
         log = self._log_since(before)
@@ -268,15 +270,26 @@ class Client:
         raise classify_failure(log, what, self.logged_in)
 
     def expand(self, text: str) -> str:
-        """把分享短链（或带短链的分享文案）展开成完整地址。"""
+        """把分享短链（或带短链的分享文案）展开成完整地址。
+
+        展开失败时TikTokDownloader会把原来的短链原样还回来，所以同样要看日志：
+        被风控必须整批停，不能当成「这条链接不可用」跳过去接着请求。
+        """
+        before = self._log_sizes()
         try:
-            reply = self._post("/douyin/share", {"text": text}, 30)
+            reply = self._request("POST", "/douyin/share", {"text": text}, 30)
         finally:
             self.throttle.mark()
-        url = reply.get("url")
-        if not url:
-            raise ItemUnavailable("分享链接展开不了（可能已失效）")
-        return str(url)
+        log = self._log_since(before)
+        trouble = trouble_in(log, self.logged_in)
+        if trouble is not None:
+            raise trouble
+        url = str(reply.get("url") or "")
+        if not url or url.strip() == text.strip() or "v.douyin.com" in url:
+            if "Response Code: 404" in log:
+                raise ItemUnavailable("分享链接已失效")
+            raise CollectError("分享链接没有展开成功")
+        return url
 
     # ---- 下载 ----
 
@@ -299,9 +312,10 @@ class Client:
         part = dest.with_name(dest.name + ".part")
         # 有的下载节点不带来源页就拒绝
         req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Referer": REFERER})
+        runner.check_stop()
         deadline = time.monotonic() + DOWNLOAD_SECONDS
         try:
-            with urllib.request.urlopen(req, timeout=20) as resp, part.open("wb") as f:  # noqa: S310
+            with urllib.request.urlopen(req, timeout=10) as resp, part.open("wb") as f:  # noqa: S310
                 expected = int(resp.headers.get("Content-Length") or 0)
                 got = 0
                 while chunk := resp.read(256 * 1024):

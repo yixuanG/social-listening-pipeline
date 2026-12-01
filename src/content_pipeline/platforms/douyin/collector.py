@@ -25,7 +25,7 @@ from . import (
     video_id_from,
     video_url,
 )
-from .client import Client, CollectError
+from .client import HOW_TO_LOGIN, Client, CollectError
 
 COMMENTS_PAGE_SIZE = 20
 SEARCH_PAGE_SIZE = 10
@@ -145,7 +145,4 @@ class DouyinCollector:
 
     def _need_login(self, what: str) -> None:
         if not self.client.logged_in:
-            raise LoginRequired(
-                f"抖音{what}需要登录信息。请把小号的登录信息放到数据目录的cookies/douyin.txt"
-                "（怎么导出见docs/抖音.md）。"
-            )
+            raise LoginRequired(f"抖音{what}需要登录信息。{HOW_TO_LOGIN}")

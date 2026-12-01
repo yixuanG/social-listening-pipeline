@@ -119,12 +119,20 @@ def cmd_collect(cfg: config_mod.Config, args: argparse.Namespace) -> int:
         from .platforms.douyin.collector import DouyinCollector
 
         log_dir = Path(cfg.douyin.log_dir).expanduser() if cfg.douyin.log_dir else None
-        client = DouyinClient(cfg.douyin.api_url, cfg.cookies_dir / "douyin.txt", throttle, log_dir)
+        client = DouyinClient(cfg.douyin.api_url, throttle, log_dir)
         collector = DouyinCollector(client)
-        if not client.logged_in:
-            print("没有登录信息：只能采指定的单条视频和它的评论，不能按博主或关键词采。")
-        if client.log_dir is None:
-            print("没有配置TikTokDownloader的日志目录：取不到数据时分不清原因，一律记为失败。")
+        why = "取不到数据时分不清原因，一律记为失败。"
+        if log_dir is None:
+            print(f"没有配置TikTokDownloader的日志目录：{why}")
+        elif client.log_dir is None:
+            print(f"配置里的日志目录不存在（{log_dir}）：{why}")
+        try:
+            if not client.logged_in:
+                print("TikTokDownloader里没有登录信息：只能采指定的单条视频和它的评论，"
+                      "不能按博主或关键词采。")
+        except Exception as e:  # noqa: BLE001 连不上、回应读不了：没法开始
+            print(e, file=sys.stderr)
+            return 2
     else:
         from .platforms.bilibili.client import Client
         from .platforms.bilibili.collector import BilibiliCollector

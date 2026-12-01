@@ -130,7 +130,7 @@ def test_search_cards_of_every_shape_give_up_their_works():
 # ---------- 失败分类 ----------
 
 @pytest.mark.parametrize("log, what, logged_in, kind, word", [
-    (FORCED_LOGIN, "detail", False, LoginRequired, "请把小号"),
+    (FORCED_LOGIN, "detail", False, LoginRequired, "docs/抖音.md"),
     (FORCED_LOGIN, "detail", True, LoginRequired, "失效"),
     ("数据解析失败 {'status_code': 2483}", "search", True, LoginRequired, "失效"),
     (EMPTY_BODY, "detail", True, RiskControl, "验证码"),
@@ -156,6 +156,7 @@ class FakeTool:
         self.gets: list[str] = []
         self.routes: dict[str, list] = {}
         self.files: dict[str, tuple[int, bytes, int | None]] = {}
+        self.cookie: str | dict = ""  # 它自己配置里的登录信息
         self.log_dir = tmp_path / "Log"
         self.log_dir.mkdir()
         self.log_file = self.log_dir / "run.log"
@@ -169,10 +170,11 @@ class FakeTool:
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 tool.posts.append((self.path, body))
-                if self.path == "/settings":
-                    reply = {"cookie": body.get("cookie")}
-                elif self.path == "/douyin/share":
-                    reply = {"url": tool.routes.get(self.path, [None])[0]}
+                if self.path == "/douyin/share":
+                    url, log = tool.routes.get(self.path, [(None, "")])[0]
+                    with tool.log_file.open("a", encoding="utf-8") as f:
+                        f.write(log)
+                    reply = {"url": url if url else body["text"]}  # 展开失败时它把原文还回来
                 else:
                     queue = tool.routes.get(self.path) or [(None, "获取数据失败！", "")]
                     item = queue.pop(0) if len(queue) > 1 else queue[0]
@@ -187,6 +189,13 @@ class FakeTool:
                 self.wfile.write(raw)
 
             def do_GET(self):
+                if self.path == "/settings":
+                    raw = json.dumps({"cookie": tool.cookie, "browser_info": None}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
                 tool.gets.append(self.path)
                 tool.headers = dict(self.headers)
                 status, body, declared = tool.files.get(self.path, (404, b"", None))
@@ -211,13 +220,19 @@ def tool(tmp_path):
     t.server.server_close()
 
 
+class Counting(Throttle):
+    def __init__(self):
+        super().__init__(0, 0, sleep=lambda s: None)
+        self.waits = 0
+
+    def wait(self):
+        self.waits += 1
+        return super().wait()
+
+
 def make(tool, tmp_path, cookie=LOGIN, log=True):
-    cookie_file = tmp_path / "douyin.txt"
-    if cookie:
-        cookie_file.write_text(cookie + "\n", encoding="utf-8")
-    client = Client(tool.url, cookie_file, Throttle(0, 0, sleep=lambda s: None),
-                    tool.log_dir if log else None)
-    return DouyinCollector(client)
+    tool.cookie = cookie
+    return DouyinCollector(Client(tool.url, Counting(), tool.log_dir if log else None))
 
 
 OK = "获取数据成功！"
@@ -226,20 +241,20 @@ OK = "获取数据成功！"
 # ---------- 客户端 ----------
 
 def test_tool_not_running_says_how_to_start_it(tmp_path):
-    client = Client("http://127.0.0.1:9", tmp_path / "c.txt", Throttle(0, 0))
-    client._guest = "ttwid=x"
+    client = Client("http://127.0.0.1:9", Throttle(0, 0))
     with pytest.raises(ToolMissing, match="docs/抖音.md"):
         client.call("/douyin/detail", {"detail_id": VID}, "detail")
 
 
-def test_login_cookie_is_handed_to_the_tool_once_and_sent_with_every_call(tool, tmp_path):
+@pytest.mark.parametrize("cookie", [LOGIN, {"ttwid": "t", "sessionid_ss": "s"}])
+def test_login_lives_in_the_tool_and_never_passes_through_us(tool, tmp_path, cookie):
     tool.routes["/douyin/detail"] = [(aweme(), OK, "")]
-    c = make(tool, tmp_path)
+    c = make(tool, tmp_path, cookie=cookie)
+    assert c.client.logged_in
     c.fetch(VID)
     c.fetch(VID)
-    assert tool.paths() == ["/settings", "/douyin/detail", "/douyin/detail"]
-    assert tool.posts[0][1] == {"cookie": LOGIN}
-    assert tool.posts[1][1] == {"detail_id": VID, "cookie": LOGIN, "source": True}
+    assert tool.paths() == ["/douyin/detail", "/douyin/detail"]  # 不去改它的配置
+    assert tool.posts[0][1] == {"detail_id": VID, "source": True}  # 请求里不带登录信息
 
 
 def test_without_login_a_guest_identity_is_fetched_once(tool, tmp_path, monkeypatch):
@@ -250,7 +265,8 @@ def test_without_login_a_guest_identity_is_fetched_once(tool, tmp_path, monkeypa
     assert not c.client.logged_in
     c.fetch(VID)
     c.fetch(VID)
-    assert asked == [1] and tool.paths() == ["/douyin/detail"] * 2  # 游客身份不写进工具的配置
+    assert asked == [1] and tool.paths() == ["/douyin/detail"] * 2
+    assert c.throttle.waits == 1  # 要到游客身份后、发第一个请求前要等
     assert tool.posts[0][1]["cookie"] == "ttwid=guest"
 
 
@@ -271,7 +287,7 @@ def test_without_log_dir_failures_are_plain_failures(tool, tmp_path):
 
 def test_listing_and_search_need_login_and_ask_nothing_without_it(tool, tmp_path):
     c = make(tool, tmp_path, cookie="")
-    with pytest.raises(LoginRequired, match="cookies/douyin.txt"):
+    with pytest.raises(LoginRequired, match="docs/抖音.md"):
         c.refs_for_creator(SEC)
     with pytest.raises(LoginRequired):
         c.refs_for_topic("考研数学", 10)
@@ -283,20 +299,21 @@ def test_creator_listing_is_reused_so_fetch_makes_no_second_request(tool, tmp_pa
     c = make(tool, tmp_path)
     refs = c.refs_for_creator(f"https://www.douyin.com/user/{SEC}")
     assert refs == [douyin.video_url("1" * 19), douyin.video_url("2" * 19)]
-    assert tool.posts[1] == ("/douyin/account", {"sec_user_id": SEC, "tab": "post",
-                                                  "cookie": LOGIN, "source": True})
+    assert tool.posts[0] == ("/douyin/account", {"sec_user_id": SEC, "tab": "post",
+                                                  "source": True})
     assert c.fetch(refs[0]).video.video_id == "1" * 19
-    assert tool.paths() == ["/settings", "/douyin/account"]
+    assert tool.paths() == ["/douyin/account"]
     tool.routes["/douyin/detail"] = [(aweme("1" * 19), OK, "")]
     c.fetch(refs[0])  # 第二次要的是新数据（比如刷新），这时才去请求
     assert tool.paths()[-1] == "/douyin/detail"
 
 
 def test_creator_given_as_share_link_is_expanded_first(tool, tmp_path):
-    tool.routes["/douyin/share"] = [f"https://www.douyin.com/user/{SEC}"]
+    tool.routes["/douyin/share"] = [(f"https://www.douyin.com/user/{SEC}", "")]
     tool.routes["/douyin/account"] = [([aweme()], OK, "")]
     c = make(tool, tmp_path)
     assert c.refs_for_creator("https://v.douyin.com/iAbCdEf/") == [douyin.video_url(VID)]
+    assert c.throttle.waits == 1  # 展开和拉列表是两次请求，中间要等
     with pytest.raises(ValueError):
         c.refs_for_creator("老王")
 
@@ -354,14 +371,54 @@ def test_fetch_refuses_wrong_work_and_skips_what_cannot_be_collected(tool, tmp_p
 
 
 def test_share_link_to_a_work_is_expanded(tool, tmp_path):
-    tool.routes["/douyin/share"] = [f"https://www.douyin.com/video/{VID}?x=1"]
+    tool.routes["/douyin/share"] = [(f"https://www.douyin.com/video/{VID}?x=1", "")]
     tool.routes["/douyin/detail"] = [(aweme(), OK, "")]
     c = make(tool, tmp_path)
     assert c.video_id_of("https://v.douyin.com/iAbCdEf/") is None
     assert c.fetch("https://v.douyin.com/iAbCdEf/").video.video_id == VID
-    tool.routes["/douyin/share"] = [None]
-    with pytest.raises(ItemUnavailable):
-        c.fetch("https://v.douyin.com/gone/")
+    assert c.throttle.waits == 1  # 展开和取作品是两次请求，中间要等
+    tool.routes["/douyin/share"] = [(f"https://www.douyin.com/user/{SEC}", "")]
+    with pytest.raises(ItemUnavailable, match="不是一条作品"):
+        c.fetch("https://v.douyin.com/someone/")
+
+
+@pytest.mark.parametrize("log, kind", [
+    ("Response Code: 403\n", RiskControl),
+    ("Response Code: 429\n", RiskControl),
+    ("[ERROR]: 请求超时\n", CollectError),
+    ("Response Code: 404\n", ItemUnavailable),
+    ("", CollectError),
+])
+def test_share_link_that_did_not_expand_is_judged_from_the_log(tool, tmp_path, log, kind):
+    """展开失败时工具把短链原样还回来。被风控不能当成「这条不可用」跳过去接着请求。"""
+    tool.routes["/douyin/share"] = [(None, log)]
+    c = make(tool, tmp_path)
+    with pytest.raises(kind):
+        c.fetch("https://v.douyin.com/iAbCdEf/")
+    with pytest.raises(kind):
+        c.refs_for_creator("https://v.douyin.com/iAbCdEf/")
+    assert tool.paths() == ["/douyin/share"] * 2  # 没有接着往下请求
+
+
+def test_short_unrecognised_reply_is_not_mistaken_for_a_deleted_work(tool, tmp_path):
+    tool.routes["/douyin/detail"] = [(None, "获取数据失败！", GONE + "[ERROR]:  数据解析失败\n")]
+    with pytest.raises(CollectError):
+        make(tool, tmp_path).fetch(VID)
+
+
+def test_same_size_streams_prefer_h264():
+    a = aweme()
+    a["video"]["bit_rate"] = [
+        {"format": "mp4", "is_h265": 1, "play_addr": {"data_size": 9, "url_list": ["http://x/265"]}},
+        {"format": "mp4", "is_h265": 0, "play_addr": {"data_size": 9, "url_list": ["http://x/264"]}},
+    ]
+    assert douyin.pick_stream(a)["urls"] == ["http://x/264"]
+
+
+def test_odd_shaped_search_cards_do_not_crash():
+    items = [{"card_info": {"attached_info": "{...}"}}, {"aweme_mix_info": "x"},
+             {"card_info": "x"}, {"aweme_info": {"aweme_id": "1"}}]
+    assert [a["aweme_id"] for a in douyin.awemes_in_search(items)] == ["1"]
 
 
 def test_comments_top_n_and_a_truly_empty_comment_area(tool, tmp_path):
@@ -405,6 +462,7 @@ def test_audio_downloads_with_referer_and_falls_back_to_the_next_node(tool, tmp_
     got = c.audio(video, tmp_path / "work")
     assert got.read_bytes() == b"video" and got.name == f"{VID}.mp4"
     assert tool.gets == ["/bad.mp4", "/ok.mp4"] and tool.posts == []
+    assert c.throttle.waits == 1  # 换下一个下载节点前要等
     assert tool.headers["Referer"] == "https://www.douyin.com/"
 
 
@@ -423,7 +481,8 @@ def test_expired_links_are_refreshed_before_downloading(tool, tmp_path):
     c = make(tool, tmp_path)
     video = douyin.normalize_video(with_urls(tool, "/old.mp4", expired=True))
     assert c.audio(video, tmp_path / "work").read_bytes() == b"fresh"
-    assert tool.gets == ["/new.mp4"] and tool.paths() == ["/settings", "/douyin/detail"]
+    assert tool.gets == ["/new.mp4"] and tool.paths() == ["/douyin/detail"]
+    assert c.throttle.waits == 1  # 重取地址和下载之间要等
 
 
 def test_stop_request_ends_a_long_listing_wait_at_once(tool, tmp_path):
@@ -471,7 +530,7 @@ def test_whole_run_by_creator_then_rerun_asks_nothing(conn, cfg, tool, tmp_path)
     before = len(tool.posts)
     s2 = collect(conn, cfg, make(tool, tmp_path), creator=SEC)
     assert s2.new_videos == 0 and s2.audio == 0 and s2.comments == 0
-    assert tool.paths()[before:] == ["/settings", "/douyin/account"]  # 只重新拉了列表
+    assert tool.paths()[before:] == ["/douyin/account"]  # 只重新拉了列表
 
 
 def test_tool_going_away_stops_the_batch_without_marking_videos(conn, cfg, tmp_path):
@@ -515,6 +574,6 @@ def test_guest_identity_request_shape(monkeypatch):
         return Resp()
 
     monkeypatch.setattr(client_mod.urllib.request, "urlopen", fake_open)
-    c = Client("http://x", None, Throttle(0, 0))
+    c = Client("http://x", Throttle(0, 0))
     assert c._guest_cookie() == "ttwid=abc"
     assert seen == {"url": client_mod.GUEST_URL, "method": "POST"}
