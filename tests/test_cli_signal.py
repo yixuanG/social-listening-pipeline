@@ -44,7 +44,7 @@ def test_sigterm_to_real_cli_stops_ytdlp(tmp_path):
         child = int(pidfile.read_text())
         cli.send_signal(signal.SIGTERM)
         cli.send_signal(signal.SIGTERM)  # 连发两次也不能打断清理
-        cli.wait(timeout=15)
+        assert cli.wait(timeout=15) == 130
         time.sleep(0.3)
         try:
             os.kill(child, 0)
@@ -57,20 +57,11 @@ def test_sigterm_to_real_cli_stops_ytdlp(tmp_path):
             cli.kill()
 
 
-def test_second_sigterm_is_ignored_once_cleanup_has_started():
-    from content_pipeline import cli
+def test_stop_request_between_start_and_registration_still_kills_child(monkeypatch):
+    """停止请求正好落在「子进程刚起来、还没登记」的那一刻，子进程也必须被终止。
 
-    before = signal.getsignal(signal.SIGTERM)
-    try:
-        with pytest.raises(KeyboardInterrupt):
-            cli.on_sigterm(signal.SIGTERM, None)
-        assert signal.getsignal(signal.SIGTERM) == signal.SIG_IGN
-    finally:
-        signal.signal(signal.SIGTERM, before)
-
-
-def test_signal_arriving_right_after_child_starts_still_cleans_it_up(monkeypatch):
-    """信号正好落在「子进程刚起来、还没记下来」的那一刻，子进程也必须被终止。"""
+    处理函数不抛异常，所以不管信号由哪个线程收到、有没有别的线程，这个窗口都不会漏。
+    """
     import subprocess as sp
 
     from content_pipeline import runner
@@ -78,34 +69,47 @@ def test_signal_arriving_right_after_child_starts_still_cleans_it_up(monkeypatch
     started = []
     real = sp.Popen
 
-    class PopenThenSignal(real):
+    class PopenThenStop(real):
         def __init__(self, *a, **k):
             super().__init__(*a, **k)
             started.append(self.pid)
-            os.kill(os.getpid(), signal.SIGTERM)  # 子进程已起来，调用方还没拿到它
+            runner.request_stop()  # 子进程已起来，调用方还没拿到它
 
-    def term(signum, frame):
-        raise KeyboardInterrupt
-
-    before = signal.signal(signal.SIGTERM, term)
-    monkeypatch.setattr(runner.subprocess, "Popen", PopenThenSignal)
-    try:
-        with pytest.raises(KeyboardInterrupt):
-            runner.run([sys.executable, "-c", "import time; time.sleep(60)"], timeout=120)
-    finally:
-        signal.signal(signal.SIGTERM, before)
+    monkeypatch.setattr(runner.subprocess, "Popen", PopenThenStop)
+    with pytest.raises(KeyboardInterrupt):
+        runner.run([sys.executable, "-c", "import time; time.sleep(60)"], timeout=120)
     time.sleep(0.3)
     assert started
     with pytest.raises(ProcessLookupError):
         os.kill(started[0], 0)
 
 
-def test_child_does_not_inherit_blocked_signals():
+def test_stop_request_from_another_thread_while_running(tmp_path):
+    import threading
+
     from content_pipeline import runner
 
-    code = (
-        "import signal\n"
-        "m = signal.pthread_sigmask(signal.SIG_BLOCK, [])\n"
-        "print(int(signal.SIGTERM in m or signal.SIGINT in m))\n"
-    )
-    assert runner.run([sys.executable, "-c", code]).stdout.strip() == "0"
+    threading.Timer(0.5, runner.request_stop).start()
+    start = time.monotonic()
+    with pytest.raises(KeyboardInterrupt):
+        runner.run([sys.executable, "-c", "import time; time.sleep(60)"], timeout=120)
+    assert time.monotonic() - start < 10
+
+
+def test_stop_request_is_repeatable_and_blocks_new_runs():
+    from content_pipeline import runner
+
+    runner.request_stop()
+    runner.request_stop()
+    with pytest.raises(KeyboardInterrupt):
+        runner.run([sys.executable, "-c", "print(1)"])
+    with pytest.raises(KeyboardInterrupt):
+        runner.sleep(30)
+
+
+def test_handler_does_not_raise():
+    from content_pipeline import cli, runner
+
+    cli.on_stop_signal(signal.SIGTERM, None)  # 不抛异常
+    cli.on_stop_signal(signal.SIGTERM, None)
+    assert runner.stop_requested()

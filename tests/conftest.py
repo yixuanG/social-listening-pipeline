@@ -9,3 +9,12 @@ def conn(tmp_path):
     db.init(c)
     yield c
     c.close()
+
+
+@pytest.fixture(autouse=True)
+def clear_stop_request():
+    from content_pipeline import runner
+
+    runner.reset_stop()
+    yield
+    runner.reset_stop()

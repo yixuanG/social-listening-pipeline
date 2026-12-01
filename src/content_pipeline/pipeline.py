@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
 
-from . import db, media
+from . import db, media, runner
 from .config import Config
 from .errors import ItemUnavailable, LoginRequired, RiskControl
 from .models import Comment, Creator, Transcript, Video
@@ -93,8 +93,10 @@ def collect(
         """做一步。返回是否成功。风控和登录失效直接往上抛；连续失败太多也停。"""
         nonlocal streak
         try:
+            runner.check_stop()
             throttle.wait()
             action()
+            runner.check_stop()  # 这一步如果是被停止请求打断的，不算它做完
         except (RiskControl, LoginRequired):
             raise  # 不是这条视频的问题，不给它记任何状态
         except ItemUnavailable as e:

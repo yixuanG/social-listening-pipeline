@@ -36,11 +36,41 @@ def require(tool: str) -> str:
     return path
 
 
-_STOP_SIGNALS = {signal.SIGTERM, signal.SIGINT}
+# ---- 停止请求 ----
+# 采集被Ctrl-C或kill时，信号处理函数不直接抛异常（异常可能落在「子进程刚起来、
+# 还没登记」的那一刻，清理就会漏掉它），而是调用request_stop()：
+# 记下「该停了」，并终止所有登记在册的外部程序。之后程序在安全的位置
+# （刚登记完一个外部程序、等它结束之后、每次等待间隔时）检查这个记号并退出。
+
+_stop = threading.Event()
+_live: set[subprocess.Popen] = set()
+_live_lock = threading.Lock()
 
 
-def _unblock_in_child() -> None:
-    signal.pthread_sigmask(signal.SIG_UNBLOCK, _STOP_SIGNALS)
+def request_stop() -> None:
+    """可以在信号处理函数里调用，也可以重复调用。"""
+    _stop.set()
+    for proc in list(_live):
+        _kill_group(proc)
+
+
+def stop_requested() -> bool:
+    return _stop.is_set()
+
+
+def check_stop() -> None:
+    if _stop.is_set():
+        raise KeyboardInterrupt
+
+
+def reset_stop() -> None:
+    _stop.clear()
+
+
+def sleep(seconds: float) -> None:
+    """可以被停止请求打断的等待。"""
+    if _stop.wait(seconds):
+        raise KeyboardInterrupt
 
 
 def _kill_group(proc: subprocess.Popen) -> None:
@@ -94,18 +124,15 @@ def run(
     threads: list[threading.Thread] = []
     timed_out = False
     try:
-        # 单独一个进程组：终止时能把它启动的子进程一并带走。
-        # 启动的这一小段时间里先挡住终止信号：否则信号正好落在「子进程已经起来、
-        # 还没记到proc里」的那一刻，清理时就不知道有这个子进程。挡住的信号不会丢，
-        # 放开后立刻送达，那时proc已经记好了。子进程里要把信号放开，不能继承这个设置。
-        blocked = signal.pthread_sigmask(signal.SIG_BLOCK, _STOP_SIGNALS)
-        try:
-            proc = subprocess.Popen(
-                args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=cwd,
-                start_new_session=True, preexec_fn=_unblock_in_child,
-            )
-        finally:
-            signal.pthread_sigmask(signal.SIG_SETMASK, blocked)
+        check_stop()
+        # 单独一个进程组：终止时能把它启动的子进程一并带走
+        proc = subprocess.Popen(
+            args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=cwd, start_new_session=True
+        )
+        with _live_lock:
+            _live.add(proc)
+        if _stop.is_set():  # 停止请求正好在启动和登记之间到达：现在补上
+            _kill_group(proc)
         threads = [
             threading.Thread(target=read, args=(proc.stdout.fileno(), out, False), daemon=True),
             threading.Thread(target=read, args=(proc.stderr.fileno(), err, bool(markers)),
@@ -119,12 +146,16 @@ def run(
             timed_out = True
     except BaseException:
         if proc is not None:
-            _kill_group(proc)  # 被Ctrl-C打断时不留下还在请求的子进程
+            _kill_group(proc)  # 被打断时不留下还在请求的子进程
             proc.wait()
+            with _live_lock:
+                _live.discard(proc)
         raise
     # 主程序已结束或超时：把整个进程组清掉，管道才会关闭，读线程才能读到结尾
     _kill_group(proc)
     proc.wait()
+    with _live_lock:
+        _live.discard(proc)
     for t in threads:
         t.join(timeout=_DRAIN_SECONDS)
     for pipe in (proc.stdout, proc.stderr):
@@ -132,6 +163,7 @@ def run(
             pipe.close()
         except OSError:
             pass
+    check_stop()  # 是被停止请求终止的：不把它当成这个程序自己的失败
     stderr = b"".join(err).decode("utf-8", errors="replace")
     if timed_out:
         stderr += f"\n超过{timeout:.0f}秒没有结束"

@@ -6,13 +6,15 @@ import random
 import time
 from collections.abc import Callable
 
+from . import runner
+
 
 class Throttle:
     def __init__(
         self,
         min_seconds: float,
         max_seconds: float,
-        sleep: Callable[[float], None] = time.sleep,
+        sleep: Callable[[float], None] = runner.sleep,  # 等待时能被停止请求打断
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         if min_seconds < 0 or max_seconds < min_seconds:
