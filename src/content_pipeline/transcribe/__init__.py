@@ -103,29 +103,30 @@ def run(
     if prepare:
         prepare()  # 先确认能用（依赖装了、模型加载得了），不行就在动任何一条之前停下
 
-    def fail(platform: str, video_id: str, error: str) -> bool:
-        """给这条视频记失败。返回False表示它其实已经有逐字稿了，不该算失败。
+    def fail(platform: str, video_id: str, error: str) -> bool | None:
+        """给这条视频记失败。返回False表示它其实已经有逐字稿了，不该算失败；
+        返回None表示库正被占用、没记上（下次运行会再试这一条）。
 
         转写期间别的程序（比如同时在跑的采集）可能已经写入了平台字幕：
         那份稿子是完整的，不能因为我们这边没转成就把它标成失败、下次又去转。
         """
         conn.rollback()
-        if db.transcript_source(conn, platform, video_id) is not None:
-            db.mark(conn, platform, video_id, "transcript")
-            return False
-        db.mark(conn, platform, video_id, "transcript", status="failed", error=error[:500])
-        return True
+        try:
+            return db.mark_transcript_failed(conn, platform, video_id, error)
+        except sqlite3.OperationalError:
+            conn.rollback()
+            return None
 
     for i, row in enumerate(rows, 1):
         platform, video_id = row["platform"], row["video_id"]
         path = Path(row["audio_path"])
         log(f"[{i}/{len(rows)}] {platform} {video_id}")
         if not path.is_file():
-            if fail(platform, video_id, f"音频文件不存在：{path}"):
+            if fail(platform, video_id, f"音频文件不存在：{path}") is False:
+                s.kept_existing += 1
+            else:
                 s.missing_audio += 1
                 log("  音频文件不存在，跳过")
-            else:
-                s.kept_existing += 1
             continue
         start = time.monotonic()
         try:
@@ -136,12 +137,12 @@ def run(
         except (KeyboardInterrupt, BackendUnavailable):
             raise  # 不是这条音频的问题，不给它记失败
         except Exception as e:  # noqa: BLE001 一条坏音频不该打断整批
-            if fail(platform, video_id, str(e)):
+            if fail(platform, video_id, str(e)) is False:
+                s.kept_existing += 1
+            else:
                 s.failed += 1
                 s.errors.append(f"{platform} {video_id}: {e}")
                 log(f"  失败：{e}")
-            else:
-                s.kept_existing += 1
             continue
         used = time.monotonic() - start
         try:

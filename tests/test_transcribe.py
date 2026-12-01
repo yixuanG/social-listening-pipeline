@@ -265,19 +265,16 @@ def test_local_failure_does_not_mark_an_existing_transcript_as_failed(conn, tmp_
 
 
 def test_failed_items_take_turns_under_a_limit(conn, tmp_path):
+    import time
+
     for v in ("BV1", "BV2", "BV3"):
         add(conn, tmp_path, v)
     seen = []
-    for round_no in range(1, 7):
+    for _ in range(6):
         fake = Fake(fail={"BV1", "BV2", "BV3"})
         quiet(conn, fake, limit=1)
         seen += fake.seen
-        # 库里的时间只精确到秒，测试里几轮都在同一秒内，这里手动拉开先后
-        conn.execute(
-            "UPDATE progress SET updated_at=? WHERE video_id=? AND stage='transcript'",
-            (round_no, seen[-1]),
-        )
-        conn.commit()
+        time.sleep(0.005)  # 连着跑，间隔只有几毫秒
     # 三条都失败过之后继续轮流，而不是总盯着第一条
     assert seen == ["BV1", "BV2", "BV3", "BV1", "BV2", "BV3"]
 
@@ -343,3 +340,59 @@ def test_database_busy_on_save_skips_that_item_only(conn, tmp_path, monkeypatch)
     s = quiet(conn, Fake())
     assert (s.done, s.failed) == (1, 1)
     assert [r["video_id"] for r in db.pending_transcripts(conn)] == ["BV1"]
+
+
+# ---- 以下对应6.2 Sol第二轮审查指出的问题 ----
+
+
+def test_subtitle_saved_between_check_and_failure_mark_is_not_marked_failed(conn, tmp_path):
+    """另一个连接正好在「看有没有稿子」和「记失败」之间写入了平台字幕。
+
+    判断和写入是同一条语句，所以不管它落在哪一刻，都不会留下「有完整稿子、状态是失败」的记录。
+    """
+    add(conn, tmp_path, "BV1")
+    other = db.connect(Path(conn.execute("PRAGMA database_list").fetchone()[2]))
+    real_rollback_then_mark = db.mark_transcript_failed
+
+    def subtitle_arrives_just_before_the_statement(conn_, platform, video_id, error):
+        db.save_transcript(other, Transcript(platform, video_id, "平台字幕", "platform_subtitle"))
+        return real_rollback_then_mark(conn_, platform, video_id, error)
+
+    import content_pipeline.db as db_mod
+
+    orig = db_mod.mark_transcript_failed
+    db_mod.mark_transcript_failed = subtitle_arrives_just_before_the_statement
+    try:
+        s = quiet(conn, Fake(fail={"BV1"}))
+    finally:
+        db_mod.mark_transcript_failed = orig
+        other.close()
+    assert (s.failed, s.kept_existing) == (0, 1)
+    assert db.is_done(conn, "bilibili", "BV1", "transcript")
+    assert db.pending_transcripts(conn) == []
+
+
+def test_mark_transcript_failed_is_a_single_conditional_statement(conn, tmp_path):
+    add(conn, tmp_path, "BV1")
+    assert db.mark_transcript_failed(conn, "bilibili", "BV1", "坏了") is True
+    db.save_transcript(conn, Transcript("bilibili", "BV1", "稿子", "platform_subtitle"))
+    assert db.mark_transcript_failed(conn, "bilibili", "BV1", "又坏了") is False
+    assert db.is_done(conn, "bilibili", "BV1", "transcript")
+
+
+def test_database_busy_while_recording_failure_does_not_stop_the_batch(conn, tmp_path, monkeypatch):
+    import sqlite3
+
+    for v in ("BV1", "BV2"):
+        add(conn, tmp_path, v)
+    real = db.mark_transcript_failed
+
+    def busy_for_first(conn_, platform, video_id, error):
+        if video_id == "BV1":
+            raise sqlite3.OperationalError("database is locked")
+        return real(conn_, platform, video_id, error)
+
+    monkeypatch.setattr(db, "mark_transcript_failed", busy_for_first)
+    fake = Fake(fail={"BV1"})
+    s = quiet(conn, fake)
+    assert fake.seen == ["BV1", "BV2"] and s.done == 1 and s.failed == 1

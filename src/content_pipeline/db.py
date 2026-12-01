@@ -337,6 +337,32 @@ def set_audio_path(conn: sqlite3.Connection, platform: str, video_id: str, path:
     conn.commit()
 
 
+def mark_transcript_failed(
+    conn: sqlite3.Connection, platform: str, video_id: str, error: str
+) -> bool:
+    """给转写这一步记失败，但只在这条视频还没有逐字稿时才记。返回是否真的记了。
+
+    「有没有逐字稿」的判断和写入是同一条语句：别的程序恰好在这一刻写入了平台字幕，
+    也不会出现「稿子是完整的、状态却是失败」的记录。
+    """
+    cur = conn.execute(
+        """INSERT OR REPLACE INTO progress (platform, video_id, stage, status, error, updated_at)
+           SELECT ?, ?, 'transcript', 'failed', ?, ?
+           WHERE NOT EXISTS (SELECT 1 FROM transcripts WHERE platform=? AND video_id=?)""",
+        (platform, video_id, error[:500], _now_ms(), platform, video_id),
+    )
+    recorded = cur.rowcount > 0
+    if not recorded:
+        mark(conn, platform, video_id, "transcript", commit=False)
+    conn.commit()
+    return recorded
+
+
+def _now_ms() -> int:
+    """进度的更新时间，毫秒。只用来排先后（最久没试的先试），秒级在快速连续运行时分不出先后。"""
+    return time.time_ns() // 1_000_000
+
+
 def mark(
     conn: sqlite3.Connection,
     platform: str,
@@ -351,7 +377,7 @@ def mark(
     conn.execute(
         """INSERT OR REPLACE INTO progress (platform, video_id, stage, status, error, updated_at)
            VALUES (?,?,?,?,?,?)""",
-        (platform, video_id, stage, status, error, int(time.time())),
+        (platform, video_id, stage, status, error, _now_ms()),
     )
     if commit:
         conn.commit()
