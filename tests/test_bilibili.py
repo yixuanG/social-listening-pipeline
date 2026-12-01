@@ -392,3 +392,114 @@ def test_slow_drip_response_can_be_abandoned_on_stop(tmp_path):
     finally:
         srv.shutdown()
     assert time.monotonic() - begin < 5
+
+
+# ---- 以下对应6.2 Sol第二轮审查指出的问题 ----
+
+
+def _serve(handler_body):
+    import http.server
+    import threading
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            try:
+                handler_body(self)
+            except OSError:
+                pass
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv
+
+
+def test_one_byte_at_a_time_cannot_outlast_the_total_time_limit(tmp_path, monkeypatch):
+    """服务器一个字节一个字节地给：总时限到了就必须放手。"""
+    import time
+
+    def drip(h):
+        h.send_response(200)
+        h.end_headers()
+        for _ in range(400):
+            h.wfile.write(b" ")
+            h.wfile.flush()
+            time.sleep(0.05)
+
+    monkeypatch.setattr(client_mod, "MAX_RESPONSE_SECONDS", 0.5)
+    srv = _serve(drip)
+    begin = time.monotonic()
+    try:
+        with pytest.raises(CollectError, match="还没收完"):
+            Client(None, no_wait(), tmp_path / "t").get_json(
+                f"http://127.0.0.1:{srv.server_port}/x"
+            )
+    finally:
+        srv.shutdown()
+    assert time.monotonic() - begin < 2
+
+
+def test_stop_during_one_byte_drip_returns_at_once(tmp_path):
+    import threading
+    import time
+
+    from content_pipeline import runner
+
+    def drip(h):
+        h.send_response(200)
+        h.end_headers()
+        for _ in range(400):
+            h.wfile.write(b" ")
+            h.wfile.flush()
+            time.sleep(0.05)
+
+    srv = _serve(drip)
+    threading.Timer(0.4, runner.request_stop).start()
+    begin = time.monotonic()
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            Client(None, no_wait(), tmp_path / "t").get_json(
+                f"http://127.0.0.1:{srv.server_port}/x"
+            )
+    finally:
+        srv.shutdown()
+    assert time.monotonic() - begin < 2
+
+
+def test_body_shorter_than_declared_length_is_rejected(tmp_path):
+    def short(h):
+        body = b'{"code": 0, "data": {"ok": 1}}'
+        h.send_response(200)
+        h.send_header("Content-Length", str(len(body) + 100))
+        h.end_headers()
+        h.wfile.write(body)
+
+    srv = _serve(short)
+    try:
+        with pytest.raises(CollectError):
+            Client(None, no_wait(), tmp_path / "t").get_json(
+                f"http://127.0.0.1:{srv.server_port}/x"
+            )
+    finally:
+        srv.shutdown()
+
+
+def test_http_403_is_still_risk_control_and_500_is_plain_failure(tmp_path):
+    def status(code):
+        def h_(h):
+            h.send_response(code)
+            h.send_header("Content-Length", "0")
+            h.end_headers()
+        return h_
+
+    for code, kind in ((403, RiskControl), (412, RiskControl), (500, CollectError)):
+        srv = _serve(status(code))
+        try:
+            with pytest.raises(kind):
+                Client(None, no_wait(), tmp_path / "t").get_json(
+                    f"http://127.0.0.1:{srv.server_port}/x"
+                )
+        finally:
+            srv.shutdown()

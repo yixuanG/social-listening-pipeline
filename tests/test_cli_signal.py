@@ -188,3 +188,20 @@ class _Summary:
     run_id = 1
     found = new_videos = already_had = with_subtitle = comments = audio = skipped = failed = 0
     stopped_reason = ""
+
+
+def test_handlers_are_restored_even_when_opening_the_database_fails(tmp_path, monkeypatch):
+    from content_pipeline import cli
+
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(f'data_dir = "{tmp_path / "data"}"\n')
+    monkeypatch.setenv("CONTENT_PIPELINE_CONFIG", str(cfg))
+
+    def boom(cfg_):
+        raise RuntimeError("库打不开")
+
+    monkeypatch.setattr(cli, "_open", boom)
+    before = {sig: signal.getsignal(sig) for sig in cli.STOP_SIGNALS}
+    with pytest.raises(RuntimeError):
+        cli.main(["collect", "bilibili", "--video", "BV13x41117TL"])
+    assert {sig: signal.getsignal(sig) for sig in cli.STOP_SIGNALS} == before
