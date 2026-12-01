@@ -25,4 +25,16 @@ context = ""
 base_url = ""
 api_key = ""
 model = ""
-fallback_model = ""      # 主模型被限流时换用
+fallback_model = ""      # 主模型被限流或过载时换用
+timeout_seconds = 60
+request_interval = 0.5   # 两次请求之间至少隔多久（秒）
+# 拿不准时往哪边偏。high：算「沾边」留下（宁可多留，导出后人工几秒就能剔掉）；
+# strict：算不相关（适合结果直接自动往下游送、没人复核的情况）。
+recall_bias = "high"
+
+# 可选：给某个主题补充说明。不写也能跑，写了判得更准，也能让更多视频不经大模型就有结论。
+# [topics."考研数学"]
+# description = "硕士研究生入学考试数学一、二、三的复习规划、知识点讲解、真题解析"
+# include = ["高数", "高等数学", "线性代数", "线代", "概率论", "数一", "数二", "数三"]
+# exclude = ["高考数学", "初中数学", "奥数"]     # 标题里出现就直接算不相关
+# rule_shortcut = true    # false：不走规则，全部交给大模型判

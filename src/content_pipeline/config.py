@@ -33,6 +33,17 @@ class LLM:
     api_key: str = ""
     model: str = ""
     fallback_model: str = ""
+    timeout_seconds: float = 60
+    request_interval: float = 0.5  # 两次请求之间至少隔多久（秒）
+    recall_bias: str = "high"  # high：拿不准算沾边（宁可多留）；strict：拿不准算不相关
+
+
+@dataclass(frozen=True)
+class TopicConfig:
+    description: str = ""
+    include: tuple[str, ...] = ()
+    exclude: tuple[str, ...] = ()
+    rule_shortcut: bool = True
 
 
 @dataclass(frozen=True)
@@ -41,6 +52,7 @@ class Config:
     limits: Limits = field(default_factory=Limits)
     transcribe: Transcribe = field(default_factory=Transcribe)
     llm: LLM = field(default_factory=LLM)
+    topics: dict[str, TopicConfig] = field(default_factory=dict)
 
     @property
     def db_path(self) -> Path:
@@ -89,7 +101,30 @@ def load(path: Path | None = None) -> Config:
         limits=_section(Limits, raw, "limits", path),
         transcribe=_section(Transcribe, raw, "transcribe", path),
         llm=_section(LLM, raw, "llm", path),
+        topics=_topics(raw, path),
     )
+
+
+def _topics(raw: dict, path: Path) -> dict[str, TopicConfig]:
+    out: dict[str, TopicConfig] = {}
+    known = {f.name for f in fields(TopicConfig)}
+    for name, values in (raw.get("topics") or {}).items():
+        if not isinstance(values, dict):
+            raise ConfigError(f"{path}的[topics.\"{name}\"]写法不对，应该是一段配置")
+        unknown = sorted(set(values) - known)
+        if unknown:
+            raise ConfigError(
+                f"{path}的[topics.\"{name}\"]里有不认识的项：{'、'.join(unknown)}。"
+                f"支持：{'、'.join(sorted(known))}。"
+            )
+        values = dict(values)
+        for key in ("include", "exclude"):
+            if key in values:
+                if not isinstance(values[key], list):
+                    raise ConfigError(f"{path}的[topics.\"{name}\"]里{key}应该是一个列表")
+                values[key] = tuple(str(x) for x in values[key])
+        out[name] = TopicConfig(**values)
+    return out
 
 
 def _section(cls, raw: dict, name: str, path: Path):

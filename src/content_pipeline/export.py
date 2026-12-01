@@ -5,8 +5,11 @@ from __future__ import annotations
 import csv
 import re
 import sqlite3
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+
+from .models import PLATFORMS
 
 COLUMNS = [
     ("platform", "平台"),
@@ -52,28 +55,95 @@ def _rows(conn: sqlite3.Connection, platform: str | None, run_id: int | None) ->
     return conn.execute(sql + " ORDER BY v.platform, v.published_at DESC", args).fetchall()
 
 
+VERDICT_LABELS = {"relevant": "相关", "partial": "沾边", "irrelevant": "不相关"}
+TOPIC_COLUMNS = ["相关性", "判定理由", "判定来源"]
+
+
+@dataclass
+class ExportResult:
+    csv_path: Path
+    count: int
+    dropped_irrelevant: int = 0
+    unjudged: int = 0
+
+    def __iter__(self):  # 兼容「路径, 条数 = export(...)」的写法
+        yield self.csv_path
+        yield self.count
+
+
+def safe_name(text: str) -> str:
+    return _safe_name(text) or "未命名"
+
+
+def _verdict(row: sqlite3.Row | None) -> str:
+    """这条视频对这个主题的结论。旧版本存的记录没有三档，按是否相关理解。"""
+    if row is None or row["status"] != "done":
+        return ""
+    if row["verdict"]:
+        return row["verdict"]
+    return "relevant" if row["is_relevant"] else "irrelevant"
+
+
 def export(
     conn: sqlite3.Connection,
     out_dir: Path,
     platform: str | None = None,
     run_id: int | None = None,
-) -> tuple[Path, int]:
-    """返回（表格文件路径，导出的视频数）。"""
+    topic: str | None = None,
+    keep: str = "default",
+) -> ExportResult:
+    """导出表格和每条视频的Markdown。
+
+    给了topic时按主题导出，多出相关性三列。keep决定留哪些：
+    default：滤掉判为不相关的；relevant：只留判为相关的；all：全留。
+    还没判过相关性的视频照常导出（不会被悄悄丢掉），并计入unjudged。
+    """
     out_dir.mkdir(parents=True, exist_ok=True)
     md_dir = out_dir / "videos"
     md_dir.mkdir(exist_ok=True)
-    rows = _rows(conn, platform, run_id)
+    # 清掉上次导出的文件，免得这次已经滤掉的视频还留着旧的Markdown
+    for old in md_dir.glob("*_*.md"):
+        if old.name.split("_", 1)[0] in PLATFORMS:
+            old.unlink()
+
+    rows = []
+    dropped = unjudged = 0
+    judged: dict[tuple[str, str], sqlite3.Row | None] = {}
+    for r in _rows(conn, platform, run_id):
+        if topic:
+            rel = conn.execute(
+                "SELECT * FROM relevance WHERE platform=? AND video_id=? AND topic=?",
+                (r["platform"], r["video_id"], topic),
+            ).fetchone()
+            verdict = _verdict(rel)
+            if not verdict:
+                unjudged += 1
+            elif (keep == "default" and verdict == "irrelevant") or (
+                keep == "relevant" and verdict != "relevant"
+            ):
+                dropped += 1
+                continue
+            judged[(r["platform"], r["video_id"])] = rel
+        rows.append(r)
+
+    def topic_cells(r: sqlite3.Row) -> list[str]:
+        rel = judged.get((r["platform"], r["video_id"]))
+        verdict = _verdict(rel)
+        if not verdict:
+            return ["未判", "", ""]
+        return [VERDICT_LABELS.get(verdict, verdict), rel["reason"], rel["model"]]
 
     csv_path = out_dir / "videos.csv"
     # utf-8-sig：Excel直接打开不乱码
     with csv_path.open("w", newline="", encoding="utf-8-sig") as f:
         w = csv.writer(f)
-        w.writerow([label for _, label in COLUMNS])
+        w.writerow([label for _, label in COLUMNS] + (TOPIC_COLUMNS if topic else []))
         for r in rows:
             d = dict(r)
             d["published"] = _fmt_time(r["published_at"])
             d["has_transcript"] = "是" if r["transcript"] else "否"
-            w.writerow(["" if d.get(k) is None else d.get(k) for k, _ in COLUMNS])
+            cells = ["" if d.get(k) is None else d.get(k) for k, _ in COLUMNS]
+            w.writerow(cells + (topic_cells(r) if topic else []))
 
     for r in rows:
         comments = conn.execute(
@@ -89,6 +159,11 @@ def export(
             f"- 发布时间：{_fmt_time(r['published_at'])}",
             f"- 链接：{r['url']}",
             f"- 点赞：{r['likes'] if r['likes'] is not None else ''}",
+        ]
+        if topic:
+            label, reason, _ = topic_cells(r)
+            lines.append(f"- 主题「{topic}」：{label}" + (f"，{reason}" if reason else ""))
+        lines += [
             "",
             "## 逐字稿",
             "",
@@ -101,4 +176,4 @@ def export(
         name = f"{r['platform']}_{r['video_id']}_{_safe_name(r['title'])}.md"
         (md_dir / name).write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-    return csv_path, len(rows)
+    return ExportResult(csv_path, len(rows), dropped, unjudged)

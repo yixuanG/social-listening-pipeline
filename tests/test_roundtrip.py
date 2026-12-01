@@ -74,7 +74,7 @@ def test_old_database_is_upgraded_and_version_bumped(tmp_path):
     old.close()
     c = db.connect(path)
     db.init(c)
-    assert c.execute("PRAGMA user_version").fetchone()[0] == db.SCHEMA_VERSION == 2
+    assert c.execute("PRAGMA user_version").fetchone()[0] == db.SCHEMA_VERSION == 3
     names = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     assert {"ref_alias", "ref_skips"} <= names
 
