@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import csv
+import fcntl
 import json
+import os
 import re
 import sqlite3
+import tempfile
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -113,12 +116,28 @@ def export(
     out_dir.mkdir(parents=True, exist_ok=True)
     md_dir = out_dir / "videos"
     md_dir.mkdir(exist_ok=True)
-    # 上次导出时程序自己生成了哪些文件。只清这份清单里的，手放进去的文件不碰
-    manifest = out_dir / MANIFEST
+    # 同一个目录同一时间只让一个导出在写：两个一起写会互相删对方刚生成的文件
+    with (out_dir / ".export.lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return _export_locked(conn, out_dir, md_dir, platform, run_id, topic, keep)
+
+
+def _previous_files(manifest: Path) -> set[str]:
+    """上次导出时程序自己生成了哪些文件。清单有一点不对劲就当它不存在：宁可不清，不可误删。"""
     try:
-        previous = set(json.loads(manifest.read_text(encoding="utf-8")))
-    except (OSError, ValueError, TypeError):
-        previous = set()
+        names = json.loads(manifest.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return set()
+    ok = isinstance(names, list) and all(
+        isinstance(n, str) and n.endswith(".md") and Path(n).name == n and "\\" not in n
+        for n in names
+    )
+    return set(names) if ok else set()
+
+
+def _export_locked(conn, out_dir, md_dir, platform, run_id, topic, keep) -> ExportResult:
+    manifest = out_dir / MANIFEST
+    previous = _previous_files(manifest)  # 只清这份清单里的，手放进去的文件不碰
 
     rows = []
     dropped = unjudged = 0
@@ -194,10 +213,14 @@ def export(
 
     # 新的都写好了，再清掉上次有、这次没有的（比如这次被滤掉的视频），最后更新清单
     for name in previous - written:
-        if "/" not in name and "\\" not in name:
-            (md_dir / name).unlink(missing_ok=True)
-    tmp = manifest.with_suffix(".tmp")
-    tmp.write_text(json.dumps(sorted(written), ensure_ascii=False), encoding="utf-8")
-    tmp.replace(manifest)
+        (md_dir / name).unlink(missing_ok=True)
+    # 临时文件用系统给的不重名的名字，不会盖掉目录里已有的文件
+    fd, tmp = tempfile.mkstemp(prefix=".exported-", suffix=".tmp", dir=out_dir)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(sorted(written), f, ensure_ascii=False)
+        os.replace(tmp, manifest)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
 
     return ExportResult(csv_path, len(rows), dropped, unjudged)

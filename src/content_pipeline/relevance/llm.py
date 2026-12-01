@@ -132,7 +132,7 @@ _THINK = re.compile(r"<think>.*?</think>", re.S)
 _FENCE = re.compile(r"^```[a-zA-Z]*\s*|\s*```$")
 
 
-_NO_ANSWER = ("无法确定", "无法判断", "不能确定", "难以判断", "示例", "例如", "比如")
+_NO_ANSWER = ("无法确定", "无法判断", "不能确定", "难以判断", "示例")
 
 
 def _pairs(pairs: list[tuple[str, object]]) -> dict:
@@ -142,11 +142,22 @@ def _pairs(pairs: list[tuple[str, object]]) -> dict:
     return dict(pairs)
 
 
+def _has_nested_verdict(value: object, top: bool = True) -> bool:
+    if isinstance(value, dict):
+        if not top and "verdict" in value:
+            return True
+        return any(_has_nested_verdict(v, False) for v in value.values())
+    if isinstance(value, list):
+        return any(_has_nested_verdict(v, False) for v in value)
+    return False
+
+
 def parse(content: str) -> tuple[str, str]:
     """从模型的回复里取出结论和理由。
 
-    容忍代码块标记、前后多出的话、思考过程。但结论必须唯一：给了几个不一样的结论、
-    JSON外面的话表示没有结论或只是举例、没写理由，都算没判出来（之后会重试）。
+    容忍代码块标记、前后多出的话、思考过程。但结论必须唯一而且完整：
+    回复里每个带结论的JSON都要是约定的三档之一、带一句理由，并且彼此一致；
+    结论藏在别的JSON里面（多半是举例）、JSON外面的话表示没有结论，都算没判出来（之后会重试）。
     """
     text = _THINK.sub("", content or "").strip()
     text = _FENCE.sub("", text).strip()
@@ -166,25 +177,26 @@ def parse(content: str) -> tuple[str, str]:
                 raise _BadOutput(f"JSON解析不了：{e}") from e
             pos = start + 1
             continue
+        if _has_nested_verdict(obj):
+            raise _BadOutput("结论嵌在别的JSON里面，分不清哪个算数")
         if isinstance(obj, dict) and "verdict" in obj:
             found.append(obj)
         pos = end
     if not found:
         raise _BadOutput("回复里没有带结论的JSON")
-    verdicts = {str(o.get("verdict")) for o in found}
+    for obj in found:
+        if obj["verdict"] not in VERDICTS:
+            raise _BadOutput(f"结论不在约定的三档里：{obj['verdict']!r}")
+        if not isinstance(obj.get("reason"), str) or not obj["reason"].strip():
+            raise _BadOutput("没有写理由")
+    verdicts = {o["verdict"] for o in found}
     if len(verdicts) > 1:
         raise _BadOutput(f"回复里有相互矛盾的结论：{sorted(verdicts)}")
-    verdict = found[0].get("verdict")
-    if verdict not in VERDICTS:
-        raise _BadOutput(f"结论不在约定的三档里：{verdict!r}")
     rest = "".join(outside)
     for mark in _NO_ANSWER:
         if mark in rest:
             raise _BadOutput(f"回复在JSON外面说了「{mark}」，结论不可信")
-    reason = str(found[0].get("reason") or "").strip()
-    if not reason:
-        raise _BadOutput("没有写理由")
-    return verdict, reason[:100]
+    return found[0]["verdict"], found[0]["reason"].strip()[:100]
 
 
 _MODERATION = ("content_management_policy", "inappropriate", "sensitive", "safety", "审核")

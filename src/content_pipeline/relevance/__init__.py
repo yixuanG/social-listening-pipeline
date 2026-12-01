@@ -183,6 +183,7 @@ def _run(conn, cfg, judge, topic, run_id, platform, limit, refresh, stale_only,
         s.by_llm += 1
         _tally(s, j.verdict)
         log(f"[{i}/{len(todo)}] {p} {vid}「{name}」{j.model}：{_label(j.verdict)}，{j.reason}")
+    runner.check_stop()  # 判最后一条时收到的停止请求也要算数（结果已经存好）
     return s
 
 

@@ -78,6 +78,18 @@ def test_same_word_written_three_ways_counts_once_and_english_matches_whole_word
     assert rules.decide(ai, "AI", "老王", [], chairs).verdict == ""
 
 
+def test_cutting_the_transcript_into_parts_does_not_invent_whole_words():
+    ai = Topic("AI")
+    # 整篇只有一处独立的「AI」；「th|ai」「ai|r」是被三等分切口切开的单词
+    body = "AI。" + "·" * 2 + "th" + "ai。。·ai" + "r" + "。" * 6
+    assert len(body) == 21 and rules._count(rules._norm(body), ("AI",)) == 1
+    assert rules.decide(ai, "AI课程", "老王", [], body).verdict == ""
+    # 排除词也按整词：「chair教程」不该因为排除了AI就被判不相关
+    off = Topic("家具", exclude=("AI",))
+    assert rules.decide(off, "chair教程", "老王", [], "讲椅子").verdict == ""
+    assert rules.decide(off, "AI 教程", "老王", [], "讲椅子").verdict == "irrelevant"
+
+
 # ---------- 给大模型的输入、解析 ----------
 
 def test_excerpt_lengths_and_material_cannot_close_its_own_wrapper():
@@ -97,6 +109,9 @@ def test_excerpt_lengths_and_material_cannot_close_its_own_wrapper():
     '{"verdict":"relevant","verdict":"irrelevant","reason":"x"}',
     '{"verdict":"relevant","reason":"  "}',
     '{"verdict":"relevant"}',
+    '{"example":{"verdict":"relevant","reason":"数学"}} {"verdict":"irrelevant","reason":"做饭"}',
+    '{"verdict":"partial","reason":"沾边"} {"verdict":"partial","reason":""}',
+    '{"verdict":"relevant","reason":["数学"]}',
 ])
 def test_parse_wants_one_clear_verdict_with_a_reason(content):
     with pytest.raises(llm._BadOutput):
@@ -498,6 +513,61 @@ def test_stop_request_ends_the_batch_before_the_next_video(conn, cfg, api):
     with pytest.raises(KeyboardInterrupt):
         quiet(conn, cfg, StopAfterFirst())
     assert len(verdicts(conn)) == 1  # 第一条存住了，第二条没碰
+
+
+def test_stop_request_during_the_last_video_still_counts(conn, cfg, api):
+    from content_pipeline import runner
+
+    add(conn, "BV1", "标题")
+    real = judge_for(api({"main": [("ok", OK)]}))[0]
+
+    class StopDuring:
+        def judge(self, messages):
+            runner.request_stop()
+            return real.judge(messages)
+
+    with pytest.raises(KeyboardInterrupt):
+        quiet(conn, cfg, StopDuring())
+    assert verdicts(conn)[("BV1", "考研数学")][2] == "done"  # 判完的这条存住了
+
+
+@pytest.mark.parametrize(
+    "manifest", ['{"手记.md": false}', "[1]", '["../手记.md"]', '["a.txt"]', "坏的"]
+)
+def test_odd_manifest_is_ignored_rather_than_trusted(conn, tmp_path, manifest):
+    add(conn, "BV1", "标题")
+    out = tmp_path / "out"
+    (out / "videos").mkdir(parents=True)
+    (out / "手记.md").write_text("外面的", encoding="utf-8")
+    (out / "videos" / "手记.md").write_text("里面的", encoding="utf-8")
+    (out / "a.txt").write_text("别的", encoding="utf-8")
+    (out / ".exported.tmp").write_text("我的文件", encoding="utf-8")
+    (out / export.MANIFEST).write_text(manifest, encoding="utf-8")
+    assert export.export(conn, out).count == 1
+    assert (out / "手记.md").exists() and (out / "videos" / "手记.md").exists()
+    assert (out / "a.txt").exists()
+    assert (out / ".exported.tmp").read_text(encoding="utf-8") == "我的文件"
+    listed = json.loads((out / export.MANIFEST).read_text(encoding="utf-8"))
+    assert listed == ["bilibili_BV1_标题.md"]
+    assert not list(out.glob(".exported-*"))
+
+
+def test_two_exports_into_one_folder_take_turns(conn, tmp_path, monkeypatch):
+    import fcntl
+
+    add(conn, "BV1", "标题")
+    out = tmp_path / "out"
+    out.mkdir()
+    with (out / ".export.lock").open("w") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        done = []
+        t = threading.Thread(target=lambda: done.append(
+            export.export(db.connect(tmp_path / "data" / "pipeline.db"), out).count))
+        t.start()
+        t.join(0.5)
+        assert t.is_alive() and not (out / "videos.csv").exists()  # 在等前一个导出结束
+    t.join(10)
+    assert done == [1]
 
 
 # ---------- 库结构升级、导出 ----------

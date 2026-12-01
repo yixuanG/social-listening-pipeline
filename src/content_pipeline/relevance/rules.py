@@ -10,7 +10,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-RULE_VERSION = "r2"
+RULE_VERSION = "r3"
 MIN_TRANSCRIPT_HITS = 3
 
 
@@ -55,8 +55,8 @@ def _norm(text: str) -> str:
     return "".join(out)
 
 
-def _count(text: str, terms: tuple[str, ...]) -> int:
-    """text里提到这些词多少处。text要先经过_norm。
+def _hits(text: str, terms: tuple[str, ...]) -> list[int]:
+    """text里提到这些词的每一处的起始位置。text要先经过_norm。
 
     纯英文数字的词按整词匹配（「AI」不算在「chair」里）。互相重叠的命中只算一处，
     所以同一个词写成「Python」「python」「ＰＹＴＨＯＮ」三种也不会重复计数。
@@ -68,12 +68,17 @@ def _count(text: str, terms: tuple[str, ...]) -> int:
         else:
             pattern = re.escape(key)
         spans += [m.span() for m in re.finditer(pattern, text)]
-    count, last_end = 0, -1
+    starts: list[int] = []
+    last_end = -1
     for start, end in sorted(spans):
         if start >= last_end:
-            count += 1
+            starts.append(start)
         last_end = max(last_end, end)
-    return count
+    return starts
+
+
+def _count(text: str, terms: tuple[str, ...]) -> int:
+    return len(_hits(text, terms))
 
 
 def decide(
@@ -86,7 +91,7 @@ def decide(
     if creator_name.strip():
         clean_title = clean_title.replace(_norm(creator_name), "")
     for word in topic.exclude:
-        if _norm(word) and _norm(word) in clean_title:
+        if _count(clean_title, (word,)):
             return RuleResult("irrelevant", f"标题含排除词「{word}」")
 
     body = _norm(transcript)
@@ -100,11 +105,9 @@ def decide(
         return RuleResult("")
     if _count(body, tuple(topic.exclude)) > 0:
         return RuleResult("")  # 正文里出现了排除词：交给大模型看上下文
-    third = max(1, len(body) // 3)
-    parts = [body[:third], body[third : 2 * third], body[2 * third :]]
-    hits = [_count(p, topic.terms) for p in parts]
-    if sum(hits) >= MIN_TRANSCRIPT_HITS and sum(1 for h in hits if h) >= 2:
-        return RuleResult(
-            "relevant", f"标题或标签提到，正文前中后共提到{sum(hits)}次"
-        )
+    # 在整篇稿子上找，再看命中落在前、中、后哪一段。先切开再找的话，切口会把单词切成假的整词
+    hits = _hits(body, topic.terms)
+    parts = {min(2, start * 3 // len(body)) for start in hits}
+    if len(hits) >= MIN_TRANSCRIPT_HITS and len(parts) >= 2:
+        return RuleResult("relevant", f"标题或标签提到，正文前中后共提到{len(hits)}次")
     return RuleResult("")
