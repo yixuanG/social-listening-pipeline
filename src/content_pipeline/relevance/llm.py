@@ -133,6 +133,7 @@ _FENCE = re.compile(r"^```[a-zA-Z]*\s*|\s*```$")
 
 
 _JSON_START = re.compile(r"[\[{]")
+_ARRAY_OF_JSON = re.compile(r"\[\s*[\[{]")
 _NO_ANSWER = ("无法确定", "无法判断", "不能确定", "难以判断", "示例")
 
 
@@ -175,14 +176,12 @@ def parse(content: str) -> tuple[str, str]:
         try:
             obj, end = decoder.raw_decode(text, start)
         except json.JSONDecodeError as e:
-            if text[start] == "[":  # 普通文字里的方括号
-                outside.append("[")
+            if text[start] == "[" and not _ARRAY_OF_JSON.match(text, start):
+                outside.append("[")  # 「[判定]」这样的普通文字
                 pos = start + 1
                 continue
-            if not found:
-                raise _BadOutput(f"JSON解析不了：{e}") from e
-            pos = start + 1
-            continue
+            # 写坏了的JSON不拆开来捡里面的东西：里面的对象可能只是举例
+            raise _BadOutput(f"JSON解析不了：{e}") from e
         # 结论只认最外层的JSON对象：包在数组里、嵌在别的对象里的多半是举例
         if _has_nested_verdict(obj, top=isinstance(obj, dict)):
             raise _BadOutput("结论嵌在别的JSON里面，分不清哪个算数")

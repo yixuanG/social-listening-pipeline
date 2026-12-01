@@ -10,7 +10,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-RULE_VERSION = "r4"
+RULE_VERSION = "r5"
 MIN_TRANSCRIPT_HITS = 3
 
 
@@ -55,8 +55,8 @@ def _norm(text: str) -> str:
     return "".join(out)
 
 
-def _hits(text: str, terms: tuple[str, ...]) -> list[int]:
-    """text里提到这些词的每一处的起始位置。text要先经过_norm。
+def _spans(text: str, terms: tuple[str, ...]) -> list[tuple[int, int]]:
+    """text里提到这些词的每一处（起、止位置）。text要先经过_norm。
 
     纯英文数字的词按整词匹配（「AI」不算在「chair」里）。互相重叠的命中只算一处，
     所以同一个词写成「Python」「python」「ＰＹＴＨＯＮ」三种也不会重复计数。
@@ -68,17 +68,30 @@ def _hits(text: str, terms: tuple[str, ...]) -> list[int]:
         else:
             pattern = re.escape(key)
         spans += [m.span() for m in re.finditer(pattern, text)]
-    starts: list[int] = []
-    last_end = -1
+    merged: list[tuple[int, int]] = []
     for start, end in sorted(spans):
-        if start >= last_end:
-            starts.append(start)
-        last_end = max(last_end, end)
-    return starts
+        if merged and start < merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
 
 
 def _count(text: str, terms: tuple[str, ...]) -> int:
-    return len(_hits(text, terms))
+    return len(_spans(text, terms))
+
+
+def _count_outside_name(title: str, name: str, terms: tuple[str, ...]) -> int:
+    """标题里提到这些词多少处，落在博主名字里的不算。
+
+    在完整的标题上找，再剔掉和名字重叠的命中。先把名字从标题里拿掉的话，
+    名字两边的字会拼在一起或被隔开，凭空造出或拆掉一个词。
+    """
+    name_spans = [m.span() for m in re.finditer(re.escape(name), title)] if name else []
+    return sum(
+        1 for start, end in _spans(title, terms)
+        if not any(start < n_end and n_start < end for n_start, n_end in name_spans)
+    )
 
 
 def decide(
@@ -86,20 +99,17 @@ def decide(
 ) -> RuleResult:
     if not topic.rule_shortcut:
         return RuleResult("")
-    # 博主名字里带关键词不算数（比如「某某英文」发的日常视频），先从标题里拿掉
-    clean_title = _norm(title)
-    if creator_name.strip():
-        # 换成一个分隔符而不是直接删：删掉会把名字两边的字拼在一起，凭空拼出或拆掉一个词
-        clean_title = clean_title.replace(_norm(creator_name), "\x00")
+    # 博主名字里带关键词不算数（比如「某某英文」发的日常视频）
+    full_title, name = _norm(title), _norm(creator_name)
     for word in topic.exclude:
-        if _count(clean_title, (word,)):
+        if _count_outside_name(full_title, name, (word,)):
             return RuleResult("irrelevant", f"标题含排除词「{word}」")
 
     body = _norm(transcript)
     if not body:
         return RuleResult("")  # 没有逐字稿时不靠规则下结论
     # 标签逐个比，不把相邻的标签拼起来
-    in_title_or_tags = _count(clean_title, topic.terms) > 0 or any(
+    in_title_or_tags = _count_outside_name(full_title, name, topic.terms) > 0 or any(
         _count(_norm(tag), topic.terms) for tag in tags
     )
     if not in_title_or_tags:
@@ -107,8 +117,8 @@ def decide(
     if _count(body, tuple(topic.exclude)) > 0:
         return RuleResult("")  # 正文里出现了排除词：交给大模型看上下文
     # 在整篇稿子上找，再看命中落在前、中、后哪一段。先切开再找的话，切口会把单词切成假的整词
-    hits = _hits(body, topic.terms)
-    parts = {min(2, start * 3 // len(body)) for start in hits}
+    hits = _spans(body, topic.terms)
+    parts = {min(2, start * 3 // len(body)) for start, _ in hits}
     if len(hits) >= MIN_TRANSCRIPT_HITS and len(parts) >= 2:
         return RuleResult("relevant", f"标题或标签提到，正文前中后共提到{len(hits)}次")
     return RuleResult("")

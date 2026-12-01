@@ -67,6 +67,7 @@ def _rows(
     return conn.execute(sql + " ORDER BY v.platform, v.published_at DESC", args).fetchall()
 
 
+LOCK_FILE = ".export-lock.db"
 MANIFEST = ".exported.json"  # 上次导出生成的Markdown文件名清单
 VERDICT_LABELS = {"relevant": "相关", "partial": "沾边", "irrelevant": "不相关"}
 TOPIC_COLUMNS = ["相关性", "判定理由", "判定来源"]
@@ -116,14 +117,13 @@ def export(
     md_dir = out_dir / "videos"
     md_dir.mkdir(exist_ok=True)
     # 同一个目录同一时间只让一个导出在写：两个一起写会互相删对方刚生成的文件
-    with (out_dir / ".export.lock").open("a") as lock:  # 追加方式打开：不动文件里已有的内容
-        try:
-            import fcntl
-        except ImportError:  # Windows没有这个模块：不排队，照常导出
-            pass
-        else:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+    # 排队用一个小的SQLite文件做锁：它的文件锁在各个系统上都能用，进程死了锁自动放开
+    lock = sqlite3.connect(out_dir / LOCK_FILE, timeout=3600, isolation_level=None)
+    try:
+        lock.execute("BEGIN EXCLUSIVE")
         return _export_locked(conn, out_dir, md_dir, platform, run_id, topic, keep)
+    finally:
+        lock.close()
 
 
 def _previous_files(manifest: Path) -> set[str]:

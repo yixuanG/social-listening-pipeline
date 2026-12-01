@@ -93,6 +93,10 @@ def test_cutting_the_transcript_into_parts_does_not_invent_whole_words():
     assert rules.decide(off, "AI小林DIY 家具翻新", "小林", [], body).verdict == "irrelevant"
     glued = Topic("考研数学")
     assert rules.decide(glued, "考研小林数学", "小林", [], BODY).verdict == ""
+    # 博主名正好是某个英文词的一部分：不能把「GoPro12」拆出一个「Go」
+    cam = Topic("运动相机", exclude=("Go",))
+    shots = "运动相机开箱。" + "铺垫" * 40 + "运动相机防抖。" + "铺垫" * 40 + "运动相机续航。"
+    assert rules.decide(cam, "GoPro12 运动相机实测", "Pro", [], shots).verdict == "relevant"
 
 
 # ---------- 给大模型的输入、解析 ----------
@@ -119,6 +123,9 @@ def test_excerpt_lengths_and_material_cannot_close_its_own_wrapper():
     '{"verdict":"relevant","reason":["数学"]}',
     '参考：[{"verdict":"irrelevant","reason":"只顺口提到主题"}]',
     '[{"verdict":"relevant","reason":"数学"}]',
+    '参考：[{"verdict":"irrelevant","reason":"只顺口提到主题"},]',
+    '参考：[ {"verdict":"irrelevant","reason":"只顺口提到主题"}',
+    '{"verdict":"relevant","reason":"讲了"} 另外 {"例":{"verdict":"relevant","reason":"x"},}',
 ])
 def test_parse_wants_one_clear_verdict_with_a_reason(content):
     with pytest.raises(llm._BadOutput):
@@ -566,32 +573,21 @@ def test_odd_manifest_is_ignored_rather_than_trusted(conn, tmp_path, manifest):
     assert not list(out.glob(".exported-*"))
 
 
-def test_two_exports_into_one_folder_take_turns(conn, tmp_path, monkeypatch):
-    import fcntl
-
+def test_two_exports_into_one_folder_take_turns(conn, tmp_path):
     add(conn, "BV1", "标题")
     out = tmp_path / "out"
     out.mkdir()
-    (out / ".export.lock").write_text("别人的内容", encoding="utf-8")
-    with (out / ".export.lock").open("a") as held:
-        fcntl.flock(held, fcntl.LOCK_EX)
-        done = []
-        t = threading.Thread(target=lambda: done.append(
-            export.export(db.connect(tmp_path / "data" / "pipeline.db"), out).count))
-        t.start()
-        t.join(0.5)
-        assert t.is_alive() and not (out / "videos.csv").exists()  # 在等前一个导出结束
+    held = sqlite3.connect(out / export.LOCK_FILE, isolation_level=None)
+    held.execute("BEGIN EXCLUSIVE")  # 另一个导出正写到一半
+    done = []
+    t = threading.Thread(target=lambda: done.append(
+        export.export(db.connect(tmp_path / "data" / "pipeline.db"), out).count))
+    t.start()
+    t.join(0.5)
+    assert t.is_alive() and not (out / "videos.csv").exists()  # 在等前一个导出结束
+    held.close()
     t.join(10)
     assert done == [1]
-    assert (out / ".export.lock").read_text(encoding="utf-8") == "别人的内容"
-
-
-def test_export_still_works_where_file_locking_is_missing(conn, tmp_path, monkeypatch):
-    import sys
-
-    add(conn, "BV1", "标题")
-    monkeypatch.setitem(sys.modules, "fcntl", None)  # 模拟Windows：导入这个模块会失败
-    assert export.export(conn, tmp_path / "out").count == 1
 
 
 # ---------- 库结构升级、导出 ----------
