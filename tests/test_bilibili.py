@@ -182,35 +182,7 @@ def test_failed_audio_download_leaves_no_temp_dir(monkeypatch, tmp_path, collect
     assert list((tmp_path / "work").iterdir()) == []
 
 
-def test_bad_download_server_is_retried_a_few_times(monkeypatch, tmp_path, collector):
-    calls = []
-
-    def flaky(extra, timeout=900):
-        calls.append(1)
-        if len(calls) < 3:
-            raise CollectError("[download] Got error: HTTP Error 567: Unknown Status")
-        out = Path(extra[extra.index("-o") + 1]).parent / "BV13x41117TL.m4a"
-        out.write_text("audio")
-
-    monkeypatch.setattr(collector.client, "ytdlp", flaky)
-    got = collector.audio(bilibili.normalize_video(info()), tmp_path / "work")
-    assert got.name == "BV13x41117TL.m4a" and len(calls) == 3
-
-
-def test_bad_download_server_gives_up_after_limit(monkeypatch, tmp_path, collector):
-    calls = []
-
-    def always(extra, timeout=900):
-        calls.append(1)
-        raise CollectError("[download] Got error: HTTP Error 567: Unknown Status")
-
-    monkeypatch.setattr(collector.client, "ytdlp", always)
-    with pytest.raises(CollectError):
-        collector.audio(bilibili.normalize_video(info()), tmp_path / "work")
-    assert len(calls) == 3 and list((tmp_path / "work").iterdir()) == []
-
-
-def test_risk_control_during_download_is_never_retried(monkeypatch, tmp_path, collector):
+def test_download_is_attempted_once_and_risk_control_propagates(monkeypatch, tmp_path, collector):
     calls = []
 
     def risk(extra, timeout=900):
@@ -310,19 +282,6 @@ def test_login_lost_is_reported_as_login_required(monkeypatch, tmp_path):
 # ---- 第二轮代码审查指出的问题 ----
 
 
-def test_567_outside_download_phase_is_not_retried(monkeypatch, tmp_path, collector):
-    calls = []
-
-    def boom(extra, timeout=900):
-        calls.append(1)
-        raise CollectError("Unable to download JSON metadata: HTTP Error 567")
-
-    monkeypatch.setattr(collector.client, "ytdlp", boom)
-    with pytest.raises(CollectError):
-        collector.audio(bilibili.normalize_video(info()), tmp_path / "work")
-    assert len(calls) == 1
-
-
 def test_audio_download_waits_before_media_and_uses_no_redirect_url(monkeypatch, tmp_path):
     seen = []
 
@@ -336,6 +295,7 @@ def test_audio_download_waits_before_media_and_uses_no_redirect_url(monkeypatch,
     a = seen[0]
     assert a[a.index("--sleep-interval") + 1] == "3"
     assert a[a.index("--max-sleep-interval") + 1] == "10"
+    assert "--http-chunk-size" in a  # 分段下载：不带范围的请求会被部分服务器拒绝（567）
     assert a[-1] == "https://www.bilibili.com/video/BV13x41117TL/"  # 带斜杠，免去一次跳转
 
 

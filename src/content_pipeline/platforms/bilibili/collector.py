@@ -25,10 +25,9 @@ from .client import LOGIN_LOST_MARKER, Client, CollectError
 
 COMMENTS_PAGE_SIZE = 20
 AUDIO_FORMAT = "bestaudio[ext=m4a]/bestaudio/best"
-# 实测：B站每次给的下载服务器不一样，其中有的固定返回HTTP 567，换一台就好。
-# 这不是风控，所以只对这一种错误重试，每次重新取一遍下载地址，最多试这么多次。
-AUDIO_ATTEMPTS = 3
-BAD_SERVER_MARKER = "[download] Got error: HTTP Error 567"  # 只认下载阶段的567
+# 实测：B站有的下载服务器（upos-sz-mirrorcosov）会拒绝不带分段范围的请求，返回HTTP 567；
+# 带上范围就正常。让yt-dlp分段下载，每个请求都会带范围。
+AUDIO_CHUNK = "10M"
 
 _VIDEO_PATH = re.compile(r"/video/(BV[0-9A-Za-z]{10}|av\d+)", re.I)
 
@@ -141,20 +140,13 @@ class BilibiliCollector:
         work_dir.mkdir(parents=True, exist_ok=True)
         tmp = Path(tempfile.mkdtemp(prefix="dl-", dir=work_dir))
         try:
-            for n in range(1, AUDIO_ATTEMPTS + 1):
-                try:
-                    self.client.ytdlp([
-                        "-f", AUDIO_FORMAT, "--no-playlist",
-                        # 取完下载地址到真正开始下载之间也要等
-                        "--sleep-interval", f"{self.throttle.min_seconds:g}",
-                        "--max-sleep-interval", f"{self.throttle.max_seconds:g}",
-                        "-o", str(tmp / "%(id)s.%(ext)s"), _canonical(video.url),
-                    ])
-                    break
-                except CollectError as e:
-                    if BAD_SERVER_MARKER not in str(e) or n == AUDIO_ATTEMPTS:
-                        raise
-                    self.throttle.wait()
+            self.client.ytdlp([
+                "-f", AUDIO_FORMAT, "--no-playlist", "--http-chunk-size", AUDIO_CHUNK,
+                # 取完下载地址到真正开始下载之间也要等
+                "--sleep-interval", f"{self.throttle.min_seconds:g}",
+                "--max-sleep-interval", f"{self.throttle.max_seconds:g}",
+                "-o", str(tmp / "%(id)s.%(ext)s"), _canonical(video.url),
+            ])
             files = [p for p in tmp.iterdir() if p.is_file() and not p.name.endswith(".part")]
             if not files:
                 raise CollectError("yt-dlp没有报错，但没有下载到文件")
