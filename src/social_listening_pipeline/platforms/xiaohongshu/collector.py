@@ -1,7 +1,7 @@
 """小红书的采集动作。由pipeline.py按步骤调用。
 
 小红书的接口签名变得快，这里不自己请求接口，而是开一个真实的浏览器窗口照常浏览：
-读页面里自带的数据，读页面自己发出的接口响应。浏览器由content_pipeline.browser驱动。
+读页面里自带的数据，读页面自己发出的接口响应。浏览器由social_listening_pipeline.browser驱动。
 """
 
 from __future__ import annotations

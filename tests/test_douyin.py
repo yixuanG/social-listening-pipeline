@@ -9,14 +9,19 @@ from pathlib import Path
 
 import pytest
 
-from content_pipeline import db, media, pipeline, relevance, runner
-from content_pipeline.config import Config
-from content_pipeline.errors import ItemUnavailable, LoginRequired, RiskControl, ToolMissing
-from content_pipeline.platforms import douyin
-from content_pipeline.platforms.douyin import client as client_mod
-from content_pipeline.platforms.douyin.client import Client, CollectError, classify_failure
-from content_pipeline.platforms.douyin.collector import DouyinCollector
-from content_pipeline.throttle import Throttle
+from social_listening_pipeline import db, media, pipeline, relevance, runner
+from social_listening_pipeline.config import Config
+from social_listening_pipeline.errors import (
+    ItemUnavailable,
+    LoginRequired,
+    RiskControl,
+    ToolMissing,
+)
+from social_listening_pipeline.platforms import douyin
+from social_listening_pipeline.platforms.douyin import client as client_mod
+from social_listening_pipeline.platforms.douyin.client import Client, CollectError, classify_failure
+from social_listening_pipeline.platforms.douyin.collector import DouyinCollector
+from social_listening_pipeline.throttle import Throttle
 
 SAMPLE = json.loads(
     (Path(__file__).parent / "fixtures/douyin/aweme_detail.json").read_text(encoding="utf-8")

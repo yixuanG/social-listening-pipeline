@@ -4,9 +4,9 @@ import csv
 import json
 from pathlib import Path
 
-from content_pipeline import db, export
-from content_pipeline.models import Comment, Transcript
-from content_pipeline.platforms import bilibili
+from social_listening_pipeline import db, export
+from social_listening_pipeline.models import Comment, Transcript
+from social_listening_pipeline.platforms import bilibili
 
 FIXTURE = Path(__file__).parent / "fixtures" / "bilibili" / "video_info.json"
 

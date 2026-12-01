@@ -9,16 +9,16 @@ from pathlib import Path
 
 import pytest
 
-from content_pipeline import db, media, pipeline, relevance
-from content_pipeline.config import Config
-from content_pipeline.errors import ItemUnavailable, LoginRequired, RiskControl
-from content_pipeline.platforms import xiaohongshu as xhs
-from content_pipeline.platforms.xiaohongshu.collector import (
+from social_listening_pipeline import db, media, pipeline, relevance
+from social_listening_pipeline.config import Config
+from social_listening_pipeline.errors import ItemUnavailable, LoginRequired, RiskControl
+from social_listening_pipeline.platforms import xiaohongshu as xhs
+from social_listening_pipeline.platforms.xiaohongshu.collector import (
     CollectError,
     XiaohongshuCollector,
     check_api,
 )
-from content_pipeline.throttle import Throttle
+from social_listening_pipeline.throttle import Throttle
 
 SAMPLE = json.loads(
     (Path(__file__).parent / "fixtures/xiaohongshu/note_detail.json").read_text(encoding="utf-8")
@@ -565,7 +565,9 @@ def files(monkeypatch):
     f = Files()
     # 真实地址是https的；测试里的假服务器只有http，不做这一步替换
     monkeypatch.setattr(xhs, "pick_stream", _plain_pick)
-    monkeypatch.setattr("content_pipeline.platforms.xiaohongshu.collector.pick_stream", _plain_pick)
+    monkeypatch.setattr(
+        "social_listening_pipeline.platforms.xiaohongshu.collector.pick_stream", _plain_pick
+    )
     yield f
     f.server.shutdown()
     f.server.server_close()
@@ -659,12 +661,12 @@ class FakeBrowser:
 
 @pytest.fixture
 def cli_env(tmp_path, monkeypatch):
-    from content_pipeline import browser
+    from social_listening_pipeline import browser
 
     config = tmp_path / "config.toml"
     config.write_text(f'data_dir = "{tmp_path / "data"}"\n[limits]\ndelay_min_seconds = 0\n'
                       "delay_max_seconds = 0\n", encoding="utf-8")
-    monkeypatch.setenv("CONTENT_PIPELINE_CONFIG", str(config))
+    monkeypatch.setenv("SOCIAL_LISTENING_PIPELINE_CONFIG", str(config))
     page = FakePage()
     opened = FakeBrowser(page)
     monkeypatch.setattr(browser, "find_browser", lambda path="": "浏览器")
@@ -677,7 +679,7 @@ def cli_env(tmp_path, monkeypatch):
     ({"url": "https://www.xiaohongshu.com/website-login/captcha"}, 3),  # 被要求验证，提前停
 ])
 def test_collect_closes_the_browser_however_it_ends(cli_env, site, code, capsys):
-    from content_pipeline import cli
+    from social_listening_pipeline import cli
 
     page, opened = cli_env
     page.sites[f"/explore/{VID}"] = site
@@ -686,7 +688,7 @@ def test_collect_closes_the_browser_however_it_ends(cli_env, site, code, capsys)
 
 
 def test_collect_reports_a_closed_window_without_a_traceback(cli_env, capsys):
-    from content_pipeline import browser, cli
+    from social_listening_pipeline import browser, cli
 
     page, opened = cli_env
 
@@ -699,7 +701,7 @@ def test_collect_reports_a_closed_window_without_a_traceback(cli_env, capsys):
 
 
 def test_login_says_whether_it_worked_and_closes_the_window(cli_env, monkeypatch, capsys):
-    from content_pipeline import cli
+    from social_listening_pipeline import cli
 
     page, opened = cli_env
     monkeypatch.setattr("builtins.input", lambda: "")

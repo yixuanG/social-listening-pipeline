@@ -1,6 +1,6 @@
 import pytest
 
-from content_pipeline import db
+from social_listening_pipeline import db
 
 
 @pytest.fixture
@@ -13,7 +13,7 @@ def conn(tmp_path):
 
 @pytest.fixture(autouse=True)
 def clear_stop_request():
-    from content_pipeline import runner
+    from social_listening_pipeline import runner
 
     runner.reset_stop()
     yield

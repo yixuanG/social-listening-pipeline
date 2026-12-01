@@ -1,4 +1,4 @@
-from content_pipeline.subtitles import srt_to_text
+from social_listening_pipeline.subtitles import srt_to_text
 
 SRT = """﻿1
 00:00:00,000 --> 00:00:02,000

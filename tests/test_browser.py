@@ -11,8 +11,8 @@ import threading
 
 import pytest
 
-from content_pipeline import browser
-from content_pipeline.errors import ToolMissing
+from social_listening_pipeline import browser
+from social_listening_pipeline.errors import ToolMissing
 
 
 def frame(payload: bytes, opcode=0x1, fin=True) -> bytes:
@@ -228,7 +228,7 @@ def test_real_browser_second_page_does_not_inherit_the_first_ones_replies(site, 
         # 页面内嵌数据外面包的那一层（两种写法）都剥得掉
         page.evaluate("window.__INITIAL_STATE__ = {user: {userInfo: {value: {guest: true}},"
                       " notes: {_value: [[1]]}}}")
-        from content_pipeline.platforms.xiaohongshu.collector import _STATE
+        from social_listening_pipeline.platforms.xiaohongshu.collector import _STATE
         assert page.eval_json(_STATE.format(expr="un(s.user.userInfo)")) == {"guest": True}
         assert page.eval_json(_STATE.format(expr="un(s.user.notes)")) == [[1]]
 

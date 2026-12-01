@@ -2,9 +2,9 @@ from pathlib import Path
 
 import pytest
 
-from content_pipeline import db, transcribe
-from content_pipeline.config import Transcribe as TranscribeConfig
-from content_pipeline.models import Transcript, Video
+from social_listening_pipeline import db, transcribe
+from social_listening_pipeline.config import Transcribe as TranscribeConfig
+from social_listening_pipeline.models import Transcript, Video
 
 
 class Fake:
@@ -155,7 +155,7 @@ def test_truncated_result_is_not_saved_as_done(conn, tmp_path, monkeypatch):
     import sys
     import types
 
-    from content_pipeline.transcribe.qwen_mlx import QwenMlx
+    from social_listening_pipeline.transcribe.qwen_mlx import QwenMlx
 
     class Result:
         text = "只转了一半"
@@ -175,7 +175,7 @@ def test_complete_result_passes_language_and_context(conn, tmp_path, monkeypatch
     import sys
     import types
 
-    from content_pipeline.transcribe.qwen_mlx import QwenMlx
+    from social_listening_pipeline.transcribe.qwen_mlx import QwenMlx
 
     seen = {}
 
@@ -312,7 +312,7 @@ def test_bad_model_gives_a_readable_error(monkeypatch):
     import sys
     import types
 
-    from content_pipeline.transcribe.qwen_mlx import QwenMlx
+    from social_listening_pipeline.transcribe.qwen_mlx import QwenMlx
 
     def boom(model_id):
         raise OSError("找不到模型文件")
@@ -358,7 +358,7 @@ def test_subtitle_saved_between_check_and_failure_mark_is_not_marked_failed(conn
         db.save_transcript(other, Transcript(platform, video_id, "平台字幕", "platform_subtitle"))
         return real_rollback_then_mark(conn_, platform, video_id, error)
 
-    import content_pipeline.db as db_mod
+    import social_listening_pipeline.db as db_mod
 
     orig = db_mod.mark_transcript_failed
     db_mod.mark_transcript_failed = subtitle_arrives_just_before_the_statement

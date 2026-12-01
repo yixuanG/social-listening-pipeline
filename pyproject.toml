@@ -1,5 +1,5 @@
 [project]
-name = "content-pipeline"
+name = "social-listening-pipeline"
 version = "0.1.0"
 description = "把B站、抖音、小红书、视频号上指定博主或主题的视频收成本地资料库"
 readme = "README.md"
@@ -12,7 +12,7 @@ dependencies = []
 asr-mlx = ["mlx-qwen3-asr==0.4.4; sys_platform == 'darwin' and platform_machine == 'arm64'"]
 
 [project.scripts]
-cpipe = "content_pipeline.cli:main"
+cpipe = "social_listening_pipeline.cli:main"
 
 [dependency-groups]
 dev = ["pytest>=8", "ruff>=0.6"]
@@ -22,7 +22,7 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/content_pipeline"]
+packages = ["src/social_listening_pipeline"]
 
 [tool.ruff]
 line-length = 100
@@ -33,7 +33,7 @@ select = ["E", "F", "I", "B", "UP"]
 
 [tool.ruff.lint.per-file-ignores]
 # 提示词是给大模型看的整段文字，不为了行宽去拆
-"src/content_pipeline/relevance/llm.py" = ["E501"]
+"src/social_listening_pipeline/relevance/llm.py" = ["E501"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

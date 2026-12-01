@@ -3,7 +3,7 @@ import subprocess
 
 import pytest
 
-from content_pipeline import media
+from social_listening_pipeline import media
 
 pytestmark = pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="没装ffmpeg")
 

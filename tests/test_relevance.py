@@ -7,11 +7,11 @@ import threading
 
 import pytest
 
-from content_pipeline import db, export, relevance
-from content_pipeline.config import LLM, Config, TopicConfig
-from content_pipeline.models import Creator, Transcript, Video
-from content_pipeline.relevance import llm, rules
-from content_pipeline.relevance.rules import Topic
+from social_listening_pipeline import db, export, relevance
+from social_listening_pipeline.config import LLM, Config, TopicConfig
+from social_listening_pipeline.models import Creator, Transcript, Video
+from social_listening_pipeline.relevance import llm, rules
+from social_listening_pipeline.relevance.rules import Topic
 
 # ---------- 规则 ----------
 
@@ -517,7 +517,7 @@ def test_changing_only_the_topic_description_makes_it_stale(conn, cfg, api):
 
 
 def test_stop_request_ends_the_batch_before_the_next_video(conn, cfg, api):
-    from content_pipeline import runner
+    from social_listening_pipeline import runner
 
     add(conn, "BV1", "标题")
     add(conn, "BV2", "标题")
@@ -536,7 +536,7 @@ def test_stop_request_ends_the_batch_before_the_next_video(conn, cfg, api):
 
 
 def test_stop_request_during_the_last_video_still_counts(conn, cfg, api):
-    from content_pipeline import runner
+    from social_listening_pipeline import runner
 
     add(conn, "BV1", "标题")
     real = judge_for(api({"main": [("ok", OK)]}))[0]

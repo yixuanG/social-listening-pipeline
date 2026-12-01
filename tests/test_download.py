@@ -5,8 +5,8 @@ import threading
 
 import pytest
 
-from content_pipeline import download
-from content_pipeline.throttle import Throttle
+from social_listening_pipeline import download
+from social_listening_pipeline.throttle import Throttle
 
 
 @pytest.fixture

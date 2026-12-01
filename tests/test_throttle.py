@@ -1,6 +1,6 @@
 import pytest
 
-from content_pipeline.throttle import Throttle
+from social_listening_pipeline.throttle import Throttle
 
 
 def make(min_s, max_s):
