@@ -73,6 +73,8 @@ def cmd_collect(cfg: config_mod.Config, args: argparse.Namespace) -> int:
 
     # 被kill（SIGTERM）时按Ctrl-C同样处理，这样正在跑的外部程序会被一并终止
     def _terminate(signum, frame):
+        # 只响应第一次：清理进行到一半时再来一个信号，不能把清理打断
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
         raise KeyboardInterrupt
 
     signal.signal(signal.SIGTERM, _terminate)
