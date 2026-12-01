@@ -63,10 +63,7 @@ def run(
     markers = [m.encode() for m in abort_markers]
     keep = max((len(m) for m in markers), default=1) - 1  # 特征可能被拆在两块数据之间
 
-    # 单独一个进程组：终止时能把它启动的子进程一并带走
-    proc = subprocess.Popen(
-        args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=cwd, start_new_session=True
-    )
+    proc: subprocess.Popen | None = None
 
     def read(fd: int, sink: list[bytes], watch: bool) -> None:
         tail = b""
@@ -90,6 +87,11 @@ def run(
     threads: list[threading.Thread] = []
     timed_out = False
     try:
+        # 单独一个进程组：终止时能把它启动的子进程一并带走。
+        # 启动放在try里面：刚启动就被打断，也会走到下面的清理。
+        proc = subprocess.Popen(
+            args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=cwd, start_new_session=True
+        )
         threads = [
             threading.Thread(target=read, args=(proc.stdout.fileno(), out, False), daemon=True),
             threading.Thread(target=read, args=(proc.stderr.fileno(), err, bool(markers)),
@@ -102,8 +104,9 @@ def run(
         except subprocess.TimeoutExpired:
             timed_out = True
     except BaseException:
-        _kill_group(proc)  # 被Ctrl-C打断时不留下还在请求的子进程
-        proc.wait()
+        if proc is not None:
+            _kill_group(proc)  # 被Ctrl-C打断时不留下还在请求的子进程
+            proc.wait()
         raise
     # 主程序已结束或超时：把整个进程组清掉，管道才会关闭，读线程才能读到结尾
     _kill_group(proc)
