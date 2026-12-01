@@ -1,0 +1,13 @@
+{
+  "_note": "手写的示例，字段名取自yt-dlp的通用输出字段，内容是虚构的。步骤1接入真实采集后，用一份脱敏的真实返回替换。",
+  "id": "BV1xx411c7XX",
+  "title": "示例视频：三分钟讲清一个知识点",
+  "webpage_url": "https://www.bilibili.com/video/BV1xx411c7XX",
+  "uploader": "示例博主",
+  "uploader_id": "10000001",
+  "timestamp": 1764547200,
+  "duration": 183.0,
+  "view_count": 12000,
+  "like_count": 800,
+  "comment_count": 56
+}

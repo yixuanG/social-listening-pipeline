@@ -1,0 +1,257 @@
+"""本机SQLite库：建表、写入（按平台视频编号去重）、进度记录。"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import time
+from collections.abc import Iterable
+from pathlib import Path
+
+from .models import STAGES, Comment, Creator, Transcript, Video
+
+SCHEMA_VERSION = 1
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS runs (
+    run_id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    platform    TEXT NOT NULL,
+    creator     TEXT NOT NULL DEFAULT '',
+    topic       TEXT NOT NULL DEFAULT '',
+    started_at  INTEGER NOT NULL,
+    finished_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS creators (
+    platform   TEXT NOT NULL,
+    creator_id TEXT NOT NULL,
+    name       TEXT NOT NULL DEFAULT '',
+    followers  INTEGER,
+    url        TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (platform, creator_id)
+);
+CREATE TABLE IF NOT EXISTS videos (
+    platform         TEXT NOT NULL,
+    video_id         TEXT NOT NULL,
+    url              TEXT NOT NULL,
+    title            TEXT NOT NULL DEFAULT '',
+    creator_id       TEXT NOT NULL DEFAULT '',
+    published_at     INTEGER,
+    duration_seconds REAL,
+    likes            INTEGER,
+    comments_count   INTEGER,
+    favorites        INTEGER,
+    shares           INTEGER,
+    views            INTEGER,
+    raw_json         TEXT NOT NULL DEFAULT '{}',
+    audio_path       TEXT NOT NULL DEFAULT '',
+    first_run_id     INTEGER,
+    PRIMARY KEY (platform, video_id)
+);
+CREATE TABLE IF NOT EXISTS run_videos (
+    run_id   INTEGER NOT NULL,
+    platform TEXT NOT NULL,
+    video_id TEXT NOT NULL,
+    PRIMARY KEY (run_id, platform, video_id)
+);
+CREATE TABLE IF NOT EXISTS comments (
+    platform     TEXT NOT NULL,
+    video_id     TEXT NOT NULL,
+    comment_id   TEXT NOT NULL,
+    text         TEXT NOT NULL,
+    likes        INTEGER,
+    published_at INTEGER,
+    author_name  TEXT NOT NULL DEFAULT '',
+    parent_id    TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (platform, video_id, comment_id)
+);
+CREATE TABLE IF NOT EXISTS transcripts (
+    platform   TEXT NOT NULL,
+    video_id   TEXT NOT NULL,
+    text       TEXT NOT NULL,
+    source     TEXT NOT NULL,
+    model      TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (platform, video_id)
+);
+CREATE TABLE IF NOT EXISTS relevance (
+    platform    TEXT NOT NULL,
+    video_id    TEXT NOT NULL,
+    topic       TEXT NOT NULL,
+    is_relevant INTEGER NOT NULL,
+    reason      TEXT NOT NULL DEFAULT '',
+    model       TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (platform, video_id, topic)
+);
+CREATE TABLE IF NOT EXISTS progress (
+    platform   TEXT NOT NULL,
+    video_id   TEXT NOT NULL,
+    stage      TEXT NOT NULL,
+    status     TEXT NOT NULL,          -- done / failed / skipped
+    error      TEXT NOT NULL DEFAULT '',
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (platform, video_id, stage)
+);
+"""
+
+
+class SchemaMismatch(Exception):
+    pass
+
+
+def connect(db_path: Path) -> sqlite3.Connection:
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA foreign_keys=ON")
+    return conn
+
+
+def init(conn: sqlite3.Connection) -> None:
+    current = conn.execute("PRAGMA user_version").fetchone()[0]
+    if current not in (0, SCHEMA_VERSION):
+        raise SchemaMismatch(
+            f"库的结构版本是{current}，代码需要{SCHEMA_VERSION}。请按合并请求里的迁移说明处理。"
+        )
+    conn.executescript(SCHEMA)
+    conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+    conn.commit()
+
+
+def start_run(conn: sqlite3.Connection, platform: str, creator: str = "", topic: str = "") -> int:
+    cur = conn.execute(
+        "INSERT INTO runs (platform, creator, topic, started_at) VALUES (?,?,?,?)",
+        (platform, creator, topic, int(time.time())),
+    )
+    conn.commit()
+    return int(cur.lastrowid)
+
+
+def finish_run(conn: sqlite3.Connection, run_id: int) -> None:
+    conn.execute("UPDATE runs SET finished_at=? WHERE run_id=?", (int(time.time()), run_id))
+    conn.commit()
+
+
+def upsert_creator(conn: sqlite3.Connection, c: Creator) -> None:
+    conn.execute(
+        """INSERT INTO creators (platform, creator_id, name, followers, url)
+           VALUES (?,?,?,?,?)
+           ON CONFLICT(platform, creator_id) DO UPDATE SET
+             name=excluded.name, followers=excluded.followers, url=excluded.url""",
+        (c.platform, c.creator_id, c.name, c.followers, c.url),
+    )
+    conn.commit()
+
+
+def upsert_video(conn: sqlite3.Connection, v: Video, run_id: int | None = None) -> bool:
+    """写入一条视频。返回True表示这条视频以前没采过。"""
+    existed = (
+        conn.execute(
+            "SELECT 1 FROM videos WHERE platform=? AND video_id=?", (v.platform, v.video_id)
+        ).fetchone()
+        is not None
+    )
+    conn.execute(
+        """INSERT INTO videos (platform, video_id, url, title, creator_id, published_at,
+             duration_seconds, likes, comments_count, favorites, shares, views, raw_json,
+             first_run_id)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+           ON CONFLICT(platform, video_id) DO UPDATE SET
+             url=excluded.url, title=excluded.title, creator_id=excluded.creator_id,
+             published_at=excluded.published_at, duration_seconds=excluded.duration_seconds,
+             likes=excluded.likes, comments_count=excluded.comments_count,
+             favorites=excluded.favorites, shares=excluded.shares, views=excluded.views,
+             raw_json=excluded.raw_json""",
+        (
+            v.platform, v.video_id, v.url, v.title, v.creator_id, v.published_at,
+            v.duration_seconds, v.likes, v.comments_count, v.favorites, v.shares, v.views,
+            json.dumps(v.raw, ensure_ascii=False), run_id,
+        ),
+    )
+    if run_id is not None:
+        conn.execute(
+            "INSERT OR IGNORE INTO run_videos (run_id, platform, video_id) VALUES (?,?,?)",
+            (run_id, v.platform, v.video_id),
+        )
+    mark(conn, v.platform, v.video_id, "metadata", commit=False)
+    conn.commit()
+    return not existed
+
+
+def replace_comments(conn: sqlite3.Connection, comments: Iterable[Comment]) -> int:
+    n = 0
+    for c in comments:
+        conn.execute(
+            """INSERT OR REPLACE INTO comments (platform, video_id, comment_id, text, likes,
+                 published_at, author_name, parent_id) VALUES (?,?,?,?,?,?,?,?)""",
+            (c.platform, c.video_id, c.comment_id, c.text, c.likes, c.published_at,
+             c.author_name, c.parent_id),
+        )
+        n += 1
+    conn.commit()
+    return n
+
+
+def save_transcript(conn: sqlite3.Connection, t: Transcript) -> None:
+    conn.execute(
+        """INSERT OR REPLACE INTO transcripts (platform, video_id, text, source, model, created_at)
+           VALUES (?,?,?,?,?,?)""",
+        (t.platform, t.video_id, t.text, t.source, t.model, int(time.time())),
+    )
+    mark(conn, t.platform, t.video_id, "transcript", commit=False)
+    conn.commit()
+
+
+def set_audio_path(conn: sqlite3.Connection, platform: str, video_id: str, path: str) -> None:
+    conn.execute(
+        "UPDATE videos SET audio_path=? WHERE platform=? AND video_id=?", (path, platform, video_id)
+    )
+    mark(conn, platform, video_id, "audio", commit=False)
+    conn.commit()
+
+
+def mark(
+    conn: sqlite3.Connection,
+    platform: str,
+    video_id: str,
+    stage: str,
+    status: str = "done",
+    error: str = "",
+    commit: bool = True,
+) -> None:
+    if stage not in STAGES:
+        raise ValueError(f"未知步骤：{stage}")
+    conn.execute(
+        """INSERT OR REPLACE INTO progress (platform, video_id, stage, status, error, updated_at)
+           VALUES (?,?,?,?,?,?)""",
+        (platform, video_id, stage, status, error, int(time.time())),
+    )
+    if commit:
+        conn.commit()
+
+
+def is_done(conn: sqlite3.Connection, platform: str, video_id: str, stage: str) -> bool:
+    """断点续采的依据：做过的步骤跳过。skipped也算做过。"""
+    row = conn.execute(
+        "SELECT status FROM progress WHERE platform=? AND video_id=? AND stage=?",
+        (platform, video_id, stage),
+    ).fetchone()
+    return row is not None and row["status"] in ("done", "skipped")
+
+
+def pending(conn: sqlite3.Connection, stage: str, platform: str | None = None) -> list[sqlite3.Row]:
+    """列出还没完成某个步骤的视频。"""
+    sql = """SELECT v.* FROM videos v
+             LEFT JOIN progress p ON p.platform=v.platform AND p.video_id=v.video_id
+                  AND p.stage=? AND p.status IN ('done','skipped')
+             WHERE p.video_id IS NULL"""
+    args: list[str] = [stage]
+    if platform:
+        sql += " AND v.platform=?"
+        args.append(platform)
+    return conn.execute(sql + " ORDER BY v.platform, v.video_id", args).fetchall()
+
+
+def counts(conn: sqlite3.Connection) -> dict[str, int]:
+    tables = ("runs", "creators", "videos", "comments", "transcripts", "relevance")
+    return {t: conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in tables}

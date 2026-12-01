@@ -1,0 +1,32 @@
+# 采集到的数据、登录信息、本机配置一律不进仓库
+/data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.mp3
+*.mp4
+*.m4a
+*.wav
+*.flv
+*.srt
+/exports/
+config.toml
+.env
+.env.*
+*cookie*
+*cookies*
+!scripts/check_no_data.py
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+.DS_Store

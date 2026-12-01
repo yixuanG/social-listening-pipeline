@@ -1,0 +1,62 @@
+"""步骤0的验收：空库建好，一条假数据能存进去再导出来。"""
+
+import csv
+import json
+from pathlib import Path
+
+from content_pipeline import db, export
+from content_pipeline.models import Comment, Transcript
+from content_pipeline.platforms import bilibili
+
+FIXTURE = Path(__file__).parent / "fixtures" / "bilibili" / "video_info.json"
+
+
+def load_info():
+    return json.loads(FIXTURE.read_text(encoding="utf-8"))
+
+
+def test_store_and_export(conn, tmp_path):
+    info = load_info()
+    video = bilibili.normalize_video(info)
+    run_id = db.start_run(conn, "bilibili", creator="10000001")
+    db.upsert_creator(conn, bilibili.normalize_creator(info))
+    assert db.upsert_video(conn, video, run_id) is True
+    db.replace_comments(
+        conn, [Comment("bilibili", video.video_id, "c1", "讲得清楚", likes=12, author_name="观众")]
+    )
+    db.save_transcript(conn, Transcript("bilibili", video.video_id, "大家好，今天讲……", "local"))
+    db.finish_run(conn, run_id)
+
+    csv_path, n = export.export(conn, tmp_path / "out", run_id=run_id)
+    assert n == 1
+    rows = list(csv.DictReader(csv_path.open(encoding="utf-8-sig")))
+    assert rows[0]["标题"] == info["title"]
+    assert rows[0]["博主"] == "示例博主"
+    assert rows[0]["有逐字稿"] == "是"
+    md = next((tmp_path / "out" / "videos").glob("*.md")).read_text(encoding="utf-8")
+    assert "大家好，今天讲" in md and "讲得清楚" in md
+
+
+def test_same_video_is_not_duplicated(conn):
+    video = bilibili.normalize_video(load_info())
+    assert db.upsert_video(conn, video) is True
+    assert db.upsert_video(conn, video) is False
+    assert db.counts(conn)["videos"] == 1
+
+
+def test_resume_skips_finished_stages(conn):
+    video = bilibili.normalize_video(load_info())
+    db.upsert_video(conn, video)
+    assert db.is_done(conn, "bilibili", video.video_id, "metadata")
+    assert [r["video_id"] for r in db.pending(conn, "transcript")] == [video.video_id]
+    db.mark(conn, "bilibili", video.video_id, "transcript", status="failed", error="超时")
+    assert len(db.pending(conn, "transcript")) == 1  # 失败的下次还要做
+    db.save_transcript(conn, Transcript("bilibili", video.video_id, "文字", "local"))
+    assert db.pending(conn, "transcript") == []
+
+
+def test_raw_data_is_kept(conn):
+    info = load_info()
+    db.upsert_video(conn, bilibili.normalize_video(info))
+    raw = conn.execute("SELECT raw_json FROM videos").fetchone()[0]
+    assert json.loads(raw)["view_count"] == info["view_count"]

@@ -1,0 +1,24 @@
+# 复制到 ~/.config/content-pipeline/config.toml 后按自己的环境修改。
+# 也可以用环境变量 CONTENT_PIPELINE_CONFIG 指向别的位置。
+# 这份文件不含任何真实地址或账号；你自己的那份不要提交进仓库。
+
+# 库文件、音频、导出结果、登录信息都放在这里。必须在仓库目录之外。
+data_dir = "~/content-pipeline-data"
+
+[limits]
+comments_top_n = 50      # 每条视频抓热度最高的前多少条评论
+delay_min_seconds = 3    # 两次请求之间的随机间隔
+delay_max_seconds = 10
+keep_video = false       # false：转完音频就删原视频
+
+[transcribe]
+# local：本机模型；external：把音频放进待转写队列，由外部工具交回逐字稿
+backend = "local"
+local_model = ""
+
+[llm]
+# 主题相关性判断用。填任意一个OpenAI兼容的接口。
+base_url = ""
+api_key = ""
+model = ""
+fallback_model = ""      # 主模型被限流时换用
