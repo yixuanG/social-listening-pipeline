@@ -1,0 +1,66 @@
+{
+  "_note": "评论接口对同一条公开视频的真实返回，只保留用到的字段，评论者名字和编号换成了假的。",
+  "code": 0,
+  "message": "OK",
+  "data": {
+    "page": {
+      "num": 1,
+      "size": 20,
+      "count": 4,
+      "acount": 4
+    },
+    "replies": [
+      {
+        "rpid": 211788620,
+        "oid": 8903802,
+        "root": 0,
+        "parent": 0,
+        "like": 74,
+        "ctime": 1488458635,
+        "rcount": 0,
+        "member": {
+          "mid": "20000000",
+          "uname": "观众1"
+        },
+        "content": {
+          "message": "感謝支持！"
+        },
+        "replies": null
+      },
+      {
+        "rpid": 211498470,
+        "oid": 8903802,
+        "root": 0,
+        "parent": 0,
+        "like": 20,
+        "ctime": 1488384090,
+        "rcount": 0,
+        "member": {
+          "mid": "20000001",
+          "uname": "观众2"
+        },
+        "content": {
+          "message": "我也觉得滴妹都可以做个穿搭系列的视频博主了"
+        },
+        "replies": null
+      },
+      {
+        "rpid": 590714381,
+        "oid": 8903802,
+        "root": 0,
+        "parent": 0,
+        "like": 2,
+        "ctime": 1516372552,
+        "rcount": 0,
+        "member": {
+          "mid": "20000002",
+          "uname": "观众3"
+        },
+        "content": {
+          "message": "后面偷室友床单没有解释(〜￣△￣)〜"
+        },
+        "replies": null
+      }
+    ]
+  }
+}

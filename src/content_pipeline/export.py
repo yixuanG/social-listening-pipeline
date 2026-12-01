@@ -5,7 +5,7 @@ from __future__ import annotations
 import csv
 import re
 import sqlite3
-from datetime import UTC, datetime
+from datetime import datetime
 from pathlib import Path
 
 COLUMNS = [
@@ -26,7 +26,7 @@ COLUMNS = [
 
 
 def _fmt_time(ts: int | None) -> str:
-    return datetime.fromtimestamp(ts, UTC).strftime("%Y-%m-%d %H:%M") if ts else ""
+    return datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M") if ts else ""  # 本机时区
 
 
 def _safe_name(text: str) -> str:

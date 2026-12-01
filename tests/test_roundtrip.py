@@ -22,7 +22,8 @@ def test_store_and_export(conn, tmp_path):
     db.upsert_creator(conn, bilibili.normalize_creator(info))
     assert db.upsert_video(conn, video, run_id) is True
     db.replace_comments(
-        conn, [Comment("bilibili", video.video_id, "c1", "讲得清楚", likes=12, author_name="观众")]
+        conn, "bilibili", video.video_id,
+        [Comment("bilibili", video.video_id, "c1", "讲得清楚", likes=12, author_name="观众")],
     )
     db.save_transcript(conn, Transcript("bilibili", video.video_id, "大家好，今天讲……", "local"))
     db.finish_run(conn, run_id)
@@ -60,3 +61,28 @@ def test_raw_data_is_kept(conn):
     db.upsert_video(conn, bilibili.normalize_video(info))
     raw = conn.execute("SELECT raw_json FROM videos").fetchone()[0]
     assert json.loads(raw)["view_count"] == info["view_count"]
+
+
+def test_old_database_is_upgraded_and_version_bumped(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "old.db"
+    old = sqlite3.connect(path)
+    old.execute("CREATE TABLE videos (platform TEXT, video_id TEXT)")
+    old.execute("PRAGMA user_version=1")
+    old.commit()
+    old.close()
+    c = db.connect(path)
+    db.init(c)
+    assert c.execute("PRAGMA user_version").fetchone()[0] == db.SCHEMA_VERSION == 2
+    names = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    assert {"ref_alias", "ref_skips"} <= names
+
+
+def test_newer_database_is_refused(tmp_path):
+    import pytest
+
+    c = db.connect(tmp_path / "new.db")
+    c.execute("PRAGMA user_version=99")
+    with pytest.raises(db.SchemaMismatch):
+        db.init(c)

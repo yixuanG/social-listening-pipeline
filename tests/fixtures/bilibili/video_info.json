@@ -1,13 +1,38 @@
 {
-  "_note": "手写的示例，字段名取自yt-dlp的通用输出字段，内容是虚构的。步骤1接入真实采集后，用一份脱敏的真实返回替换。",
-  "id": "BV1xx411c7XX",
-  "title": "示例视频：三分钟讲清一个知识点",
-  "webpage_url": "https://www.bilibili.com/video/BV1xx411c7XX",
+  "_note": "yt-dlp 2026.11.23 对一条公开视频的真实输出（-J --skip-download --no-playlist --write-subs），已删掉格式列表等大字段，博主名和编号换成了假的。",
+  "id": "BV13x41117TL",
+  "title": "示例视频：英文歌分享",
+  "description": "（已省略）",
+  "webpage_url": "https://www.bilibili.com/video/BV13x41117TL",
+  "original_url": "https://www.bilibili.com/video/BV13x41117TL",
   "uploader": "示例博主",
   "uploader_id": "10000001",
-  "timestamp": 1764547200,
-  "duration": 183.0,
-  "view_count": 12000,
-  "like_count": 800,
-  "comment_count": 56
+  "timestamp": 1488353834,
+  "upload_date": "20170301",
+  "duration": 554.117,
+  "view_count": 5900,
+  "like_count": 24,
+  "comment_count": 17,
+  "tags": [
+    "英语",
+    "公开课"
+  ],
+  "subtitles": {
+    "danmaku": [
+      {
+        "ext": "xml",
+        "url": "https://comment.bilibili.com/14694589.xml"
+      }
+    ]
+  },
+  "_old_archive_ids": [
+    "bilibili 8903802_part1"
+  ],
+  "extractor": "BiliBili",
+  "extractor_key": "BiliBili",
+  "_type": "video",
+  "ext": "mp4",
+  "format_id": "30080+30280",
+  "acodec": "mp4a.40.2",
+  "vcodec": "avc1.640032"
 }
