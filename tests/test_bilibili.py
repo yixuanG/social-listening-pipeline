@@ -503,3 +503,36 @@ def test_http_403_is_still_risk_control_and_500_is_plain_failure(tmp_path):
                 )
         finally:
             srv.shutdown()
+
+
+def test_abandoned_request_does_not_follow_a_later_redirect(tmp_path, monkeypatch):
+    """主线程已经因超时放手，服务器这时才回302：不能再去请求跳转目标。"""
+    import time
+
+    hits = []
+
+    def late_redirect(h):
+        hits.append(h.path)
+        if h.path == "/a":
+            time.sleep(1.0)  # 比总时限长
+            h.send_response(302)
+            h.send_header("Location", "/b")
+            h.end_headers()
+        else:
+            body = b'{"code": 0, "data": {}}'
+            h.send_response(200)
+            h.send_header("Content-Length", str(len(body)))
+            h.end_headers()
+            h.wfile.write(body)
+
+    monkeypatch.setattr(client_mod, "MAX_RESPONSE_SECONDS", 0.3)
+    srv = _serve(late_redirect)
+    try:
+        with pytest.raises(CollectError, match="还没收完"):
+            Client(None, no_wait(), tmp_path / "t").get_json(
+                f"http://127.0.0.1:{srv.server_port}/a"
+            )
+        time.sleep(1.5)  # 等那个被放手的请求收到302
+    finally:
+        srv.shutdown()
+    assert hits == ["/a"]
