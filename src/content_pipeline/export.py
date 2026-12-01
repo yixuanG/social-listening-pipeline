@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import csv
-import fcntl
 import json
 import os
 import re
@@ -117,8 +116,13 @@ def export(
     md_dir = out_dir / "videos"
     md_dir.mkdir(exist_ok=True)
     # 同一个目录同一时间只让一个导出在写：两个一起写会互相删对方刚生成的文件
-    with (out_dir / ".export.lock").open("w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with (out_dir / ".export.lock").open("a") as lock:  # 追加方式打开：不动文件里已有的内容
+        try:
+            import fcntl
+        except ImportError:  # Windows没有这个模块：不排队，照常导出
+            pass
+        else:
+            fcntl.flock(lock, fcntl.LOCK_EX)
         return _export_locked(conn, out_dir, md_dir, platform, run_id, topic, keep)
 
 

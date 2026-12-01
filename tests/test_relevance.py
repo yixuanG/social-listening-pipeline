@@ -88,6 +88,11 @@ def test_cutting_the_transcript_into_parts_does_not_invent_whole_words():
     off = Topic("家具", exclude=("AI",))
     assert rules.decide(off, "chair教程", "老王", [], "讲椅子").verdict == ""
     assert rules.decide(off, "AI 教程", "老王", [], "讲椅子").verdict == "irrelevant"
+    # 博主名夹在中间：去掉名字不能把两边拼成「AIDIY」而让排除词失效，也不能拼出新词
+    body = "家具翻新。" + "铺垫" * 40 + "家具打磨。" + "铺垫" * 40 + "家具上漆。"
+    assert rules.decide(off, "AI小林DIY 家具翻新", "小林", [], body).verdict == "irrelevant"
+    glued = Topic("考研数学")
+    assert rules.decide(glued, "考研小林数学", "小林", [], BODY).verdict == ""
 
 
 # ---------- 给大模型的输入、解析 ----------
@@ -112,10 +117,18 @@ def test_excerpt_lengths_and_material_cannot_close_its_own_wrapper():
     '{"example":{"verdict":"relevant","reason":"数学"}} {"verdict":"irrelevant","reason":"做饭"}',
     '{"verdict":"partial","reason":"沾边"} {"verdict":"partial","reason":""}',
     '{"verdict":"relevant","reason":["数学"]}',
+    '参考：[{"verdict":"irrelevant","reason":"只顺口提到主题"}]',
+    '[{"verdict":"relevant","reason":"数学"}]',
 ])
 def test_parse_wants_one_clear_verdict_with_a_reason(content):
     with pytest.raises(llm._BadOutput):
         llm.parse(content)
+
+
+def test_parse_is_not_thrown_by_ordinary_brackets_or_explaining_words():
+    ok = '{"verdict":"partial","reason":"沾边"}'
+    assert llm.parse(f"[判定] 比如标题提到了，例如正文也有：{ok}") == ("partial", "沾边")
+    assert llm.parse(f"{ok}\n[完]") == ("partial", "沾边")
 
 
 def test_parse_accepts_the_same_verdict_said_twice():
@@ -541,11 +554,12 @@ def test_odd_manifest_is_ignored_rather_than_trusted(conn, tmp_path, manifest):
     (out / "手记.md").write_text("外面的", encoding="utf-8")
     (out / "videos" / "手记.md").write_text("里面的", encoding="utf-8")
     (out / "a.txt").write_text("别的", encoding="utf-8")
+    (out / "videos" / "a.txt").write_text("别的", encoding="utf-8")
     (out / ".exported.tmp").write_text("我的文件", encoding="utf-8")
     (out / export.MANIFEST).write_text(manifest, encoding="utf-8")
     assert export.export(conn, out).count == 1
     assert (out / "手记.md").exists() and (out / "videos" / "手记.md").exists()
-    assert (out / "a.txt").exists()
+    assert (out / "a.txt").exists() and (out / "videos" / "a.txt").exists()
     assert (out / ".exported.tmp").read_text(encoding="utf-8") == "我的文件"
     listed = json.loads((out / export.MANIFEST).read_text(encoding="utf-8"))
     assert listed == ["bilibili_BV1_标题.md"]
@@ -558,7 +572,8 @@ def test_two_exports_into_one_folder_take_turns(conn, tmp_path, monkeypatch):
     add(conn, "BV1", "标题")
     out = tmp_path / "out"
     out.mkdir()
-    with (out / ".export.lock").open("w") as held:
+    (out / ".export.lock").write_text("别人的内容", encoding="utf-8")
+    with (out / ".export.lock").open("a") as held:
         fcntl.flock(held, fcntl.LOCK_EX)
         done = []
         t = threading.Thread(target=lambda: done.append(
@@ -568,6 +583,15 @@ def test_two_exports_into_one_folder_take_turns(conn, tmp_path, monkeypatch):
         assert t.is_alive() and not (out / "videos.csv").exists()  # 在等前一个导出结束
     t.join(10)
     assert done == [1]
+    assert (out / ".export.lock").read_text(encoding="utf-8") == "别人的内容"
+
+
+def test_export_still_works_where_file_locking_is_missing(conn, tmp_path, monkeypatch):
+    import sys
+
+    add(conn, "BV1", "标题")
+    monkeypatch.setitem(sys.modules, "fcntl", None)  # 模拟Windows：导入这个模块会失败
+    assert export.export(conn, tmp_path / "out").count == 1
 
 
 # ---------- 库结构升级、导出 ----------

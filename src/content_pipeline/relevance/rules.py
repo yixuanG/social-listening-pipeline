@@ -10,7 +10,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-RULE_VERSION = "r3"
+RULE_VERSION = "r4"
 MIN_TRANSCRIPT_HITS = 3
 
 
@@ -89,7 +89,8 @@ def decide(
     # 博主名字里带关键词不算数（比如「某某英文」发的日常视频），先从标题里拿掉
     clean_title = _norm(title)
     if creator_name.strip():
-        clean_title = clean_title.replace(_norm(creator_name), "")
+        # 换成一个分隔符而不是直接删：删掉会把名字两边的字拼在一起，凭空拼出或拆掉一个词
+        clean_title = clean_title.replace(_norm(creator_name), "\x00")
     for word in topic.exclude:
         if _count(clean_title, (word,)):
             return RuleResult("irrelevant", f"标题含排除词「{word}」")

@@ -132,6 +132,7 @@ _THINK = re.compile(r"<think>.*?</think>", re.S)
 _FENCE = re.compile(r"^```[a-zA-Z]*\s*|\s*```$")
 
 
+_JSON_START = re.compile(r"[\[{]")
 _NO_ANSWER = ("无法确定", "无法判断", "不能确定", "难以判断", "示例")
 
 
@@ -165,19 +166,25 @@ def parse(content: str) -> tuple[str, str]:
     found: list[dict] = []
     outside, pos = [], 0
     while True:
-        start = text.find("{", pos)
-        if start < 0:
+        m = _JSON_START.search(text, pos)
+        if m is None:
             outside.append(text[pos:])
             break
+        start = m.start()
         outside.append(text[pos:start])
         try:
             obj, end = decoder.raw_decode(text, start)
         except json.JSONDecodeError as e:
+            if text[start] == "[":  # 普通文字里的方括号
+                outside.append("[")
+                pos = start + 1
+                continue
             if not found:
                 raise _BadOutput(f"JSON解析不了：{e}") from e
             pos = start + 1
             continue
-        if _has_nested_verdict(obj):
+        # 结论只认最外层的JSON对象：包在数组里、嵌在别的对象里的多半是举例
+        if _has_nested_verdict(obj, top=isinstance(obj, dict)):
             raise _BadOutput("结论嵌在别的JSON里面，分不清哪个算数")
         if isinstance(obj, dict) and "verdict" in obj:
             found.append(obj)
