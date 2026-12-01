@@ -98,7 +98,7 @@ def cmd_collect(cfg: config_mod.Config, args: argparse.Namespace) -> int:
     if not (args.creator or args.topic or args.video):
         print("至少给一个：--creator、--topic、--video", file=sys.stderr)
         return 2
-    if args.platform != "bilibili":
+    if args.platform not in ("bilibili", "douyin"):
         print(f"{args.platform}还没实现", file=sys.stderr)
         return 2
 
@@ -111,14 +111,28 @@ def cmd_collect(cfg: config_mod.Config, args: argparse.Namespace) -> int:
         print("已经有一个采集在运行，等它结束再试。", file=sys.stderr)
         return 2
 
-    from .platforms.bilibili.client import Client
-    from .platforms.bilibili.collector import BilibiliCollector
-
     throttle = Throttle(cfg.limits.delay_min_seconds, cfg.limits.delay_max_seconds)
-    client = Client(cfg.cookies_dir / "bilibili.txt", throttle, cfg.tmp_dir)
-    collector = BilibiliCollector(client)
-    if not client.logged_in:
-        print("没有登录信息：只能采指定的单条视频，取不到字幕，评论最多3条。")
+    if args.platform == "douyin":
+        from pathlib import Path
+
+        from .platforms.douyin.client import Client as DouyinClient
+        from .platforms.douyin.collector import DouyinCollector
+
+        log_dir = Path(cfg.douyin.log_dir).expanduser() if cfg.douyin.log_dir else None
+        client = DouyinClient(cfg.douyin.api_url, cfg.cookies_dir / "douyin.txt", throttle, log_dir)
+        collector = DouyinCollector(client)
+        if not client.logged_in:
+            print("没有登录信息：只能采指定的单条视频和它的评论，不能按博主或关键词采。")
+        if client.log_dir is None:
+            print("没有配置TikTokDownloader的日志目录：取不到数据时分不清原因，一律记为失败。")
+    else:
+        from .platforms.bilibili.client import Client
+        from .platforms.bilibili.collector import BilibiliCollector
+
+        client = Client(cfg.cookies_dir / "bilibili.txt", throttle, cfg.tmp_dir)
+        collector = BilibiliCollector(client)
+        if not client.logged_in:
+            print("没有登录信息：只能采指定的单条视频，取不到字幕，评论最多3条。")
 
     runner.reset_stop()  # 同一个进程里上一次采集留下的停止记号不带到这一次
     previous = install_stop_handlers()
