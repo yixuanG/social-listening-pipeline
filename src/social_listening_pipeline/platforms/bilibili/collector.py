@@ -45,7 +45,7 @@ def _canonical(ref: str) -> str:
     return f"https://www.bilibili.com/video/{m.group(1)}/" if m else ref
 
 
-SEARCH_TRIES = 3  # 搜索被412拦住时最多发几次，见refs_for_topic
+SEARCH_TRIES = 3  # 搜索被412拦住时最多发几次（别的风控不重发），见refs_for_topic
 
 
 class BilibiliCollector:
@@ -73,8 +73,9 @@ class BilibiliCollector:
         self._need_login("按关键词搜索")
         # 实测（2026-12-02）：登录后B站搜索接口时好时坏，同一条搜索连发几次，
         # 大约每三次有一次直接回412，隔几秒再发就正常。yt-dlp自己的重试管不到这一步，
-        # 所以这里由我们重发：只限搜索这一个请求，最多发SEARCH_TRIES次，每次照常隔开；
-        # 次次都是412才当风控处理。其他请求仍然一见风控就停。
+        # 所以这里由我们重发：只限搜索这一个请求、只限412，最多发SEARCH_TRIES次，每次照常隔开；
+        # 次次都是412才当风控处理。验证码（352）、限流（429）等别的风控照旧一见就停，
+        # 其他请求也仍然一见风控就停。
         for attempt in range(SEARCH_TRIES):
             self.throttle.wait()
             try:
@@ -82,8 +83,8 @@ class BilibiliCollector:
                     ["--flat-playlist", f"bilisearch{limit}:{topic}"]
                 )
                 break
-            except RiskControl:
-                if attempt == SEARCH_TRIES - 1:
+            except RiskControl as e:
+                if "412" not in str(e) or attempt == SEARCH_TRIES - 1:
                     raise
         return self._video_urls(data)
 

@@ -539,35 +539,59 @@ def test_abandoned_request_does_not_follow_a_later_redirect(tmp_path, monkeypatc
 
 
 
-def test_topic_search_retries_only_on_412(monkeypatch, collector):
-    """B站搜索时好时坏：被412拦住时再发，最多SEARCH_TRIES次；次次被拦才算风控。"""
-    from social_listening_pipeline.platforms.bilibili import collector as mod
-    c = collector
-    monkeypatch.setattr(c.client, "cookies_file", c.client.cookies_file or "x")
-    monkeypatch.setattr(c.throttle, "wait", lambda: 0.0)
-    calls = []
-    outcomes = [RiskControl("B站风控：HTTP Error 412"),
-                ({"entries": [{"url": "https://www.bilibili.com/video/BV13x41117TL"}]}, "")]
+def _search_client(monkeypatch, tmp_path, stderrs):
+    """真实的Client和Throttle（假时钟），只把yt-dlp换成按顺序给出的结果。"""
+    cookies = tmp_path / "cookies.txt"
+    cookies.write_text("# Netscape HTTP Cookie File\n")
+    slept, now, calls = [], [0.0], []
 
-    def fake(extra):
-        calls.append(extra)
-        out = outcomes.pop(0)
-        if isinstance(out, Exception):
-            raise out
-        return out
+    def sleep(s):
+        slept.append(s)
+        now[0] += s
 
-    monkeypatch.setattr(c.client, "ytdlp_json", fake)
+    def fake_run(args, timeout=0, **kw):
+        calls.append(args)
+        now[0] += 1  # 一次请求本身花1秒
+        err = stderrs.pop(0)
+        if err:
+            return runner.Result(1, "", err)
+        return runner.Result(0, json.dumps({"entries": [
+            {"url": "https://www.bilibili.com/video/BV13x41117TL"}]}), "")
+
+    monkeypatch.setattr(runner, "run", fake_run)
+    c = Client(cookies, Throttle(3, 10, sleep=sleep, clock=lambda: now[0]), tmp_path / "tmp")
+    return BilibiliCollector(c), calls, slept
+
+
+E412 = "ERROR: 关键词: Unable to download JSON metadata: HTTP Error 412: Precondition Failed\n"
+
+
+def test_topic_search_resends_after_412_with_full_gap(monkeypatch, tmp_path):
+    """B站搜索时好时坏：被412拦住后隔一个完整间隔再发。"""
+    c, calls, slept = _search_client(monkeypatch, tmp_path, [E412, ""])
     assert c.refs_for_topic("考研", 5) == ["https://www.bilibili.com/video/BV13x41117TL"]
     assert len(calls) == 2
+    # 第一次搜索前不等；重发前从上次请求结束算起等满3～10秒
+    assert len(slept) == 1 and 3 <= slept[0] <= 10
 
-    calls.clear()
-    outcomes[:] = [RiskControl("B站风控：HTTP Error 412")] * mod.SEARCH_TRIES
+
+def test_topic_search_gives_up_after_three_412s(monkeypatch, tmp_path):
+    from social_listening_pipeline.platforms.bilibili import collector as mod
+
+    c, calls, slept = _search_client(monkeypatch, tmp_path, [E412] * mod.SEARCH_TRIES)
     with pytest.raises(RiskControl):
         c.refs_for_topic("考研", 5)
     assert len(calls) == mod.SEARCH_TRIES
+    assert len(slept) == mod.SEARCH_TRIES - 1 and all(3 <= s <= 10 for s in slept)
 
-    calls.clear()
-    outcomes[:] = [LoginRequired("登录信息已失效")]
-    with pytest.raises(LoginRequired):
+
+@pytest.mark.parametrize("stderr, kind", [
+    ("ERROR: [BiliBili] x: rejected by server (352)\n", RiskControl),   # 验证码
+    ("ERROR: 关键词: HTTP Error 429: Too Many Requests\n", RiskControl),  # 限流
+    ("ERROR: 关键词: Unable to download JSON metadata: HTTP Error 500\n", CollectError),
+])
+def test_topic_search_does_not_resend_other_failures(monkeypatch, tmp_path, stderr, kind):
+    c, calls, _ = _search_client(monkeypatch, tmp_path, [stderr, ""])
+    with pytest.raises(kind):
         c.refs_for_topic("考研", 5)
-    assert len(calls) == 1  # 别的错误不重发
+    assert len(calls) == 1
