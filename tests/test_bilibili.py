@@ -538,7 +538,6 @@ def test_abandoned_request_does_not_follow_a_later_redirect(tmp_path, monkeypatc
     assert hits == ["/a"]
 
 
-
 def _search_client(monkeypatch, tmp_path, stderrs):
     """真实的Client和Throttle（假时钟），只把yt-dlp换成按顺序给出的结果。"""
     cookies = tmp_path / "cookies.txt"
@@ -551,7 +550,7 @@ def _search_client(monkeypatch, tmp_path, stderrs):
 
     def fake_run(args, timeout=0, **kw):
         calls.append(args)
-        now[0] += 1  # 一次请求本身花1秒
+        now[0] += 10  # 请求本身花满最长间隔：漏了throttle.mark()就会少等，必然失败
         err = stderrs.pop(0)
         if err:
             return runner.Result(1, "", err)
