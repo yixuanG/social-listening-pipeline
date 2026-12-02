@@ -1,5 +1,6 @@
 """抖音。TikTokDownloader和下载节点都用本机起的假服务代替，不发真实请求。"""
 
+import base64
 import copy
 import http.server
 import json
@@ -19,7 +20,12 @@ from social_listening_pipeline.errors import (
 )
 from social_listening_pipeline.platforms import douyin
 from social_listening_pipeline.platforms.douyin import client as client_mod
-from social_listening_pipeline.platforms.douyin.client import Client, CollectError, classify_failure
+from social_listening_pipeline.platforms.douyin.client import (
+    Client,
+    CollectError,
+    classify_failure,
+    trouble_in,
+)
 from social_listening_pipeline.platforms.douyin.collector import DouyinCollector
 from social_listening_pipeline.throttle import Throttle
 
@@ -587,3 +593,63 @@ def test_guest_identity_request_shape(monkeypatch):
     c = Client("http://x", Throttle(0, 0))
     assert c._guest_cookie() == "ttwid=abc"
     assert seen == {"url": client_mod.GUEST_URL, "method": "POST"}
+
+
+# ---------- 要求过验证（2026-12-02实测） ----------
+
+def _verify_header(info, name="x-vc-bdturing-parameters", quote="'"):
+    value = base64.b64encode(json.dumps(info).encode()).decode().rstrip("=")
+    return (f"[INFO]:  Response Code: 200\n[INFO]:  Response Headers: {{{quote}content-length"
+            f"{quote}: {quote}563{quote}, {quote}{name}{quote}: {quote}{value}{quote}, "
+            f"{quote}status_code{quote}: {quote}0{quote}, {quote}bd-tt-error-code{quote}: "
+            f"{quote}0{quote}}}\n")
+
+
+BDTURING = _verify_header({"code": "10000", "from": "shark_admin", "type": "verify",
+                           "subtype": "semantic_reasoning", "region": "cn"})
+PAGE_OK = ("[INFO]:  Response Code: 200\n[INFO]:  Response Headers: {'content-length': '21438', "
+           "'status_code': '0', 'bd-tt-error-code': '0'}\n")
+
+
+@pytest.mark.parametrize("log, kind, word", [
+    (BDTURING, RiskControl, "semantic_reasoning"),
+    (_verify_header({"subtype": "slide"}, "X-Vc-Bdturing-Parameters", '"'), RiskControl, "slide"),
+    ("Response Headers: {'x-vc-bdturing-parameters': '@@not-base64@@'}", RiskControl, "验证码"),
+    ("Response Headers: {'bdturing-verify': 'xyz'}", RiskControl, "验证码"),
+    ("Response Headers: {'x-tt-verify-passport-decision': 'e30'}", RiskControl, "安全验证"),
+    ("数据解析失败 {'status_code': 8}", LoginRequired, "失效"),
+    ("数据解析失败 {'status_code': 10001, 'data': None}", RiskControl, "10001"),
+    ("数据解析失败 {'search_nil_info': {'search_nil_item': 'hit_shark'}}", RiskControl,
+     "search_nil_info"),
+    ('数据解析失败 {"search_nil_info": {"search_nil_type": "verify_check"}}', RiskControl,
+     "search_nil_info"),
+])
+def test_verification_and_body_codes_are_recognised(log, kind, word):
+    e = trouble_in(log, True)
+    assert type(e) is kind and word in str(e)
+    assert "eyJ" not in str(e)  # 不把原始的base64值带进报错
+
+
+def test_header_status_code_zero_is_not_trouble():
+    assert trouble_in(PAGE_OK, True) is None
+    assert trouble_in("{'search_nil_info': {'search_nil_type': 'empty_session'}}", True) is None
+
+
+def test_search_stopped_half_way_by_verification_is_not_taken_as_the_whole(tool, tmp_path):
+    """第1页正常、第2页要求过验证码：不能当成只搜到10条，要整批停下并说清楚。"""
+    first_page = [{"aweme_info": aweme(str(n) * 19)} for n in range(1, 10)] + [
+        {"aweme_info": aweme("1" + "0" * 18)}]
+    tool.routes["/douyin/search/video"] = [(first_page, OK, PAGE_OK + BDTURING)]
+    with pytest.raises(RiskControl) as e:
+        make(tool, tmp_path).refs_for_topic("贵州考公", 100)
+    assert "semantic_reasoning" in str(e.value) and "10条" in str(e.value)
+
+
+def test_search_blocked_on_the_first_page_is_not_an_empty_result(tool, tmp_path):
+    tool.routes["/douyin/search/video"] = [(None, "搜索结果为空！", BDTURING)]
+    with pytest.raises(RiskControl, match="验证码"):
+        make(tool, tmp_path).refs_for_topic("贵州省考", 30)
+    # 真的搜不到（日志里没有验证信号）仍然是空结果
+    tool.routes["/douyin/search/video"] = [(None, "搜索结果为空！", PAGE_OK)]
+    assert make(tool, tmp_path).refs_for_topic("没人搜的词", 30) == []
+
