@@ -536,3 +536,38 @@ def test_abandoned_request_does_not_follow_a_later_redirect(tmp_path, monkeypatc
     finally:
         srv.shutdown()
     assert hits == ["/a"]
+
+
+
+def test_topic_search_retries_only_on_412(monkeypatch, collector):
+    """B站搜索时好时坏：被412拦住时再发，最多SEARCH_TRIES次；次次被拦才算风控。"""
+    from social_listening_pipeline.platforms.bilibili import collector as mod
+    c = collector
+    monkeypatch.setattr(c.client, "cookies_file", c.client.cookies_file or "x")
+    monkeypatch.setattr(c.throttle, "wait", lambda: 0.0)
+    calls = []
+    outcomes = [RiskControl("B站风控：HTTP Error 412"),
+                ({"entries": [{"url": "https://www.bilibili.com/video/BV13x41117TL"}]}, "")]
+
+    def fake(extra):
+        calls.append(extra)
+        out = outcomes.pop(0)
+        if isinstance(out, Exception):
+            raise out
+        return out
+
+    monkeypatch.setattr(c.client, "ytdlp_json", fake)
+    assert c.refs_for_topic("考研", 5) == ["https://www.bilibili.com/video/BV13x41117TL"]
+    assert len(calls) == 2
+
+    calls.clear()
+    outcomes[:] = [RiskControl("B站风控：HTTP Error 412")] * mod.SEARCH_TRIES
+    with pytest.raises(RiskControl):
+        c.refs_for_topic("考研", 5)
+    assert len(calls) == mod.SEARCH_TRIES
+
+    calls.clear()
+    outcomes[:] = [LoginRequired("登录信息已失效")]
+    with pytest.raises(LoginRequired):
+        c.refs_for_topic("考研", 5)
+    assert len(calls) == 1  # 别的错误不重发

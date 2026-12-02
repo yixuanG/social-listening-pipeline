@@ -8,7 +8,7 @@ import shutil
 import tempfile
 from pathlib import Path
 
-from ...errors import ItemUnavailable, LoginRequired
+from ...errors import ItemUnavailable, LoginRequired, RiskControl
 from ...models import Comment, Video
 from ...pipeline import Fetched
 from ...subtitles import srt_to_text
@@ -45,6 +45,9 @@ def _canonical(ref: str) -> str:
     return f"https://www.bilibili.com/video/{m.group(1)}/" if m else ref
 
 
+SEARCH_TRIES = 3  # 搜索被412拦住时最多发几次，见refs_for_topic
+
+
 class BilibiliCollector:
     platform = PLATFORM
 
@@ -68,8 +71,20 @@ class BilibiliCollector:
     def refs_for_topic(self, topic: str, limit: int) -> list[str]:
         """按关键词搜索，取前limit条。yt-dlp的搜索不能选排序方式。"""
         self._need_login("按关键词搜索")
-        self.throttle.wait()
-        data, _ = self.client.ytdlp_json(["--flat-playlist", f"bilisearch{limit}:{topic}"])
+        # 实测（2026-12-02）：登录后B站搜索接口时好时坏，同一条搜索连发几次，
+        # 大约每三次有一次直接回412，隔几秒再发就正常。yt-dlp自己的重试管不到这一步，
+        # 所以这里由我们重发：只限搜索这一个请求，最多发SEARCH_TRIES次，每次照常隔开；
+        # 次次都是412才当风控处理。其他请求仍然一见风控就停。
+        for attempt in range(SEARCH_TRIES):
+            self.throttle.wait()
+            try:
+                data, _ = self.client.ytdlp_json(
+                    ["--flat-playlist", f"bilisearch{limit}:{topic}"]
+                )
+                break
+            except RiskControl:
+                if attempt == SEARCH_TRIES - 1:
+                    raise
         return self._video_urls(data)
 
     @staticmethod
