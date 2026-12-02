@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import quote, urlparse
 
+from ...browser import BrowserError
 from ...download import fetch_file
 from ...errors import ItemUnavailable, LoginRequired, RiskControl
 from ...models import Comment, Video
@@ -41,7 +42,8 @@ RISK_CODES = {300011, 300012, 300013, 300015, 300017, 300031}
 LOGIN_CODES = {-100}  # 登录已过期
 NEED_LOGIN_CODES = {-101}  # 无登录信息：这一项要登录才给
 # 代码-1是笼统的失败，带着这些字时是被限了（比如「搜索次数已达今日上限」）
-LIMIT_WORDS = ("上限", "频繁", "限制", "验证", "异常")
+# 只认明确的说法：「系统异常」「参数异常」这类笼统的失败不算，记为一般失败、下次重试
+LIMIT_WORDS = ("上限", "频繁", "限制", "验证", "账号异常", "频次异常", "环境异常", "访问异常")
 RISK_TEXT = ("请通过验证", "访问频繁", "安全验证", "滑块", "操作频繁", "安全限制", "访问频次异常",
              "请求太频繁", "今日上限", "账号异常", "Security Verification", "Requests too frequent")
 LOGIN_TEXT = ("登录后查看搜索结果",)
@@ -50,7 +52,7 @@ NO_ACCESS_TEXT = ("暂时无法浏览",)
 MAX_SCROLLS = 300
 IDLE_SCROLLS = 3
 SCROLL_WAIT = 3.0  # 滚动后最多等多久接口回来（一回来就往下走）
-SEARCH_READY_POLLS = 8  # 搜索页打开后，最多看几轮（每轮最多等1秒）首屏结果到没到
+SEARCH_READY_POLLS = 8  # 搜索页打开后，最多看几轮（每轮最多等1.5秒）首屏结果到没到
 
 # 搜索页「筛选 → 笔记类型 → 视频」。按看得见的文字找，不按位置找（界面改版时位置先变）。
 # 做法参照xpzouying/xiaohongshu-mcp和jackwener/OpenCLI。第一步把筛选面板呼出来：
@@ -71,7 +73,7 @@ _PICK_VIDEO = """(() => {
     if (!(group.innerText || '').includes('笔记类型')) continue;
     for (const opt of group.querySelectorAll('*')) {
       if (opt.children.length === 0 && (opt.innerText || '').trim() === '视频' && visible(opt)) {
-        (opt.closest('.tags, .tag, span, div') || opt).click();
+        opt.click();  // 点最里层的字：事件会往外冒，挂在外层选项上的处理也收得到
         return 'clicked';
       }
     }
@@ -314,11 +316,16 @@ class XiaohongshuCollector:
         take = lambda d: cards.extend(d.get("items") or [])  # noqa: E731
         more, told = self._search_first_screen(cards, take)
         if cards and more:  # 混排第一屏就到底了的话，筛不筛都一样
-            switched = self._only_videos()
+            clicked, switched = self._only_videos()
             if switched is not None:
                 cards.clear()
                 more, told = self._read_search_replies(switched, take)
+            elif clicked:
+                # 点上了但没等到新结果：页面现在是混排还是只看视频说不准。已有的卡片照用
+                # （反正只留视频），但首屏的「还有更多」不再作数，往下滚时平台再说了才算
+                told = False
         if not cards and more:
+            self._check_page()
             self._check_blocked_text()
             raise CollectError(
                 "搜索页没有读到结果，也没有收到平台「没有结果」的确认（可能还没加载出来，或被拦了）"
@@ -357,24 +364,32 @@ class XiaohongshuCollector:
                 told = more
         return more, told
 
-    def _only_videos(self) -> list[dict[str, Any]] | None:
-        """点「视频」筛选。点上了、而且平台按筛选重新给了结果，返回那批接口响应；否则None。"""
+    def _only_videos(self) -> tuple[bool, list[dict[str, Any]] | None]:
+        """点「视频」筛选。返回（点上了没有, 平台按筛选重新给的那批接口响应或None）。
+
+        等新结果回来之后才记下请求时刻，免得接下来的第一次滚动不隔开就发。
+        """
         self.throttle.wait()
         try:
-            if self.page.eval_json(_OPEN_FILTER) != "opened":
-                return None
-            self.page.wait(1.0)
-            picked = self.page.eval_json(_PICK_VIDEO)
+            try:
+                if self.page.eval_json(_OPEN_FILTER) != "opened":
+                    return False, None
+                self.page.wait(1.0)
+                picked = self.page.eval_json(_PICK_VIDEO)
+            except BrowserError:
+                # 页面脚本跑到一半页面换了（常见的是被跳去验证页）：先看是不是验证页
+                self._check_page()
+                return False, None
+            if picked != "clicked":
+                return False, None
+            for _ in range(SEARCH_READY_POLLS):
+                self._check_page()
+                got = check_api(self.page.responses("/search/notes", wait=1.0), self.logged_in)
+                if got:
+                    return True, got
+            return True, None
         finally:
             self.throttle.mark()
-        if picked != "clicked":
-            return None
-        for _ in range(SEARCH_READY_POLLS):
-            self._check_page()
-            got = check_api(self.page.responses("/search/notes", wait=1.0), self.logged_in)
-            if got:
-                return got
-        return None
 
     def _remember(self, refs: list[tuple[str, str]], source: str) -> list[str]:
         urls = []

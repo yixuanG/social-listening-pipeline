@@ -8,6 +8,7 @@ import os
 import socket
 import struct
 import threading
+import time
 
 import pytest
 
@@ -176,6 +177,10 @@ def test_real_browser_reads_state_and_the_pages_own_api_replies(site, tmp_path):
         first = page.responses("/api/first")
         assert [(r["status"], len(r["json"]["big"])) for r in first] == [(200, 200000)]
         assert page.responses("/api/first") == []  # 每个响应只给一次
+        t = time.monotonic()
+        page.wait(0.2)  # 让/api/first以外的请求也有机会收完
+        assert page.responses("/api/none", settle=0, wait=0.6) == []
+        assert time.monotonic() - t >= 0.75  # 别的接口收完了不算，要等满
         page.scroll("#inner", 500)  # 它自己不能滚，要滚到外面那层
         more = page.responses("/api/more", settle=1.5)
         assert [r["status"] for r in more] == [461]
@@ -277,12 +282,12 @@ INNER_PAGE = """<!doctype html><html><body style="margin:0;height:100vh;overflow
 <div class="filter">筛选</div>
 <div class="filter-panel" style="display:none"><div class="filters"><span>笔记类型</span>
 <div class="tags"><span>不限</span></div>
-<div class="tags"><span id="v">视频</span></div></div></div>
+<div class="tags" id="vt"><span>视频</span></div></div></div>
 <div class="wrapper" style="height:90vh;overflow-y:auto"><div style="height:5000px">x</div></div>
 <script>
 document.querySelector('.filter').addEventListener('mouseover', () => {
   document.querySelector('.filter-panel').style.display = 'block'; });
-document.getElementById('v').addEventListener('click', () => fetch('/api/search/notes?video'));
+document.getElementById('vt').addEventListener('click', () => fetch('/api/search/notes?video'));
 document.querySelector('.wrapper').addEventListener('scroll', () => {
   if (!window.done) { window.done = 1; setTimeout(() => fetch('/api/search/notes?p2'), 800); } });
 </script></body></html>"""
@@ -317,6 +322,8 @@ def test_real_browser_scrolls_the_inner_area_and_waits_for_the_slow_reply(inner_
     with browser.launch(_binary(), tmp_path / "profile", headless=True) as b:
         page = b.page
         page.goto(inner_site + "/search", settle=0.3)
+        assert page.scroll("#nope") is False  # 给了区域却找不到：只试整页，不去别处乱滚
+        assert page.evaluate("document.querySelector('.wrapper').scrollTop") == 0
         assert page.scroll() is True  # 整页滚不动，找到里面那层滚了
         assert page.responses("/search/notes", settle=0) == []  # 接口0.8秒后才发
         got = page.responses("/search/notes", settle=0, wait=3)

@@ -312,8 +312,8 @@ class Page:
     def scroll(self, selector: str = "", pixels: int = 1600) -> bool:
         """往下滚一段，返回页面真的动了没有。
 
-        selector给了就滚那个区域（它自己不能滚时找它外面第一个能滚的）。没给时滚整页；
-        整页本身不能滚时（有的网站整页固定、内容在里面一层滚，比如小红书新版搜索页），
+        selector给了就滚那个区域（它自己不能滚时找它外面第一个能滚的，都不能滚就滚整页）。
+        没给时滚整页；整页本身不能滚时（有的网站整页固定、内容在里面一层滚，比如小红书新版搜索页），
         找画面里占地最大的那个能滚的区域。立刻滚到位，不用平滑动画：动画没走完就去
         等接口，容易以为没滚出新内容。
 
@@ -326,7 +326,7 @@ class Page:
             " while (e && e !== document.body && !canScroll(e)) e = e.parentElement;"
             " if (!e || e === document.body || e === document.documentElement) {"
             "   e = null; const root = document.scrollingElement || document.documentElement;"
-            "   if (!canScroll(root)) { let best = 0;"
+            f"   if ({'false' if selector else 'true'} && !canScroll(root)) {{ let best = 0;"
             "     for (const x of document.querySelectorAll('*')) {"
             "       const st = getComputedStyle(x).overflowY;"
             "       if ((st !== 'auto' && st !== 'scroll') || !canScroll(x)) continue;"

@@ -828,6 +828,8 @@ def test_verification_page_that_appears_late_is_caught_while_waiting():
     ({"status": 461, "json": None, "verify": "102"}, RiskControl),
     ({"status": 200, "json": {"code": 0, "data": {}}, "verify": "102"}, RiskControl),
     ({"status": 200, "json": {"code": -1, "msg": "参数错误"}}, CollectError),
+    ({"status": 200, "json": {"code": -1, "msg": "系统异常，请稍后再试"}}, CollectError),
+    ({"status": 200, "json": {"code": -1, "msg": "账号异常"}}, RiskControl),
 ])
 def test_more_kinds_of_blocked_replies_are_recognised(response, kind):
     with pytest.raises(kind):
@@ -839,4 +841,104 @@ def test_inner_note_type_decides_even_if_the_card_has_its_own_type():
 
     card = {"id": "a" * 24, "type": "note", "note_card": {"type": "video"}}
     assert card_refs([card]) == [("a" * 24, "")]
+
+
+def test_filter_clicked_but_no_new_results_keeps_what_it_has_without_erroring():
+    c, page = make()
+    page.sites["/search_result"] = {
+        "api": [api("/v1/search/notes", {"items": search_cards(["a" * 24]), "has_more": True})],
+        "filter": [],  # 点上了，但平台没按筛选重新给结果
+    }
+    assert len(c.refs_for_topic("贵州考公", 20)) == 1  # 首屏的「还有更多」不再作数
+
+
+def test_filter_that_leaves_no_videos_is_an_empty_result():
+    c, page = make()
+    page.sites["/search_result"] = {
+        "api": [api("/v1/search/notes", {"items": search_cards(["9" * 24], "normal"),
+                                          "has_more": True})],
+        "filter": [api("/v1/search/notes", {"items": [], "has_more": False})],
+    }
+    assert c.refs_for_topic("贵州考公", 20) == [] and page.scrolls == []
+
+
+def test_rare_word_with_everything_on_the_first_screen_neither_filters_nor_scrolls():
+    c, page = make()
+    page.sites["/search_result"] = {
+        "api": [api("/v1/search/notes", {"items": search_cards(["a" * 24, "b" * 24]),
+                                          "has_more": False})],
+        "filter": [api("/v1/search/notes", {"items": [], "has_more": False})],
+    }
+    assert len(c.refs_for_topic("冷门词", 50)) == 2
+    assert page.actions == [] and page.scrolls == []
+
+
+def test_request_time_is_recorded_only_after_the_filtered_results_arrive():
+    """记早了，接下来的第一次滚动就不会隔开。"""
+    page = FakePage()
+    order = page.actions
+
+    class Marking(Counting):
+        def mark(self):
+            order.append("mark")
+            super().mark()
+
+    c = XiaohongshuCollector(page, Marking())
+    page.sites["/search_result"] = {
+        "api": [api("/v1/search/notes", {"items": search_cards(["a" * 24]), "has_more": True})],
+        "filter": [api("/v1/search/notes", {"items": search_cards(["b" * 24, "c" * 24]),
+                                            "has_more": True})],
+    }
+    real = page.responses
+
+    def noting(part, settle=0.5, wait=0.0):
+        got = real(part)
+        if got and "pick-video" in order:
+            order.append("filtered results")
+        return got
+
+    page.responses = noting
+    c.refs_for_topic("贵州考公", 2)
+    tail = order[order.index("pick-video"):]
+    assert tail.index("filtered results") < tail.index("mark")
+
+
+def test_page_swapped_for_a_verification_page_mid_filter_is_risk_control():
+    from social_listening_pipeline.browser import BrowserError
+
+    c, page = make()
+    page.sites["/search_result"] = {
+        "api": [api("/v1/search/notes", {"items": search_cards(["a" * 24]), "has_more": True})],
+        "filter": "no-panel",
+    }
+    real = page.eval_json
+
+    def bounce(expression):
+        if "no-panel" in expression:
+            page.now["url"] = "https://www.xiaohongshu.com/website-login/captcha?x=1"
+            raise BrowserError("页面里的脚本出错：Execution context was destroyed")
+        return real(expression)
+
+    page.eval_json = bounce
+    with pytest.raises(RiskControl):
+        c.refs_for_topic("贵州考公", 20)
+
+
+def test_verification_page_reached_during_the_last_wait_is_still_caught():
+    from social_listening_pipeline.platforms.xiaohongshu import collector as mod
+
+    c, page = make()
+    page.sites["/search_result"] = {}
+    real, calls = page.responses, []
+
+    def late(part, settle=0.5, wait=0.0):
+        if part == "/search/notes":
+            calls.append(part)
+        if len(calls) == mod.SEARCH_READY_POLLS:  # 最后一轮等待时才跳过去
+            page.now["url"] = "https://www.xiaohongshu.com/website-login/captcha?x=1"
+        return real(part)
+
+    page.responses = late
+    with pytest.raises(RiskControl):
+        c.refs_for_topic("贵州考公", 20)
 
