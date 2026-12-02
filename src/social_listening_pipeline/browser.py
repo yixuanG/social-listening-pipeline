@@ -173,6 +173,8 @@ class Page:
         self._id = 0
         self._requests: dict[str, dict[str, Any]] = {}
         self._finished: list[str] = []
+        self._sent = 0  # 记下的请求按发出的先后编号
+        self._newest: dict[str, int] = {}  # 接口地址（不带参数）→ 发往它的最新一个请求的编号
         self._loaded = False
         self.call("Page.enable")
         self.call("Network.enable")
@@ -216,7 +218,11 @@ class Page:
         elif method == "Network.requestWillBeSent":
             request = p.get("request") or {}
             if self.track in request.get("url", "") and request.get("method") != "OPTIONS":
-                self._requests[rid] = {"url": request["url"], "status": 0}
+                self._sent += 1
+                endpoint = request["url"].split("?", 1)[0]
+                self._newest[endpoint] = self._sent
+                self._requests[rid] = {"url": request["url"], "status": 0,
+                                       "sent": self._sent, "endpoint": endpoint}
         elif method == "Network.responseReceived" and rid in self._requests:
             response = p.get("response") or {}
             self._requests[rid]["status"] = response.get("status", 0)
@@ -240,6 +246,7 @@ class Page:
         self._loaded = False
         self._requests.clear()
         self._finished.clear()
+        self._newest.clear()
         result = self.call("Page.navigate", {"url": url}, timeout)
         if result.get("errorText"):
             raise BrowserError(f"页面打不开：{result['errorText']}")
@@ -283,6 +290,9 @@ class Page:
         wait：最多再等这么久，等到至少有一个收完就提前往下走（滚动后接口回得慢时用）。
         每项：{"url", "status", "json"}，响应头要求过验证时多一个"verify"，
         被页面自己取消的多一个"canceled"。内容取不到或不是JSON时json为None。
+        读的时候页面已经又往同一个接口（地址相同，不看参数）发了更新的请求的，多一个"superseded"：
+        页面的状态以最新那个请求为准，这一个是上一轮的。"canceled"本身分不清是页面换了查询条件
+        把它顶掉了，还是页面自己等超时了、收到出错的响应后不要了；要认前一种得看"superseded"。
         """
         def mine(info: dict[str, Any] | None) -> bool:
             return info is not None and part in info["url"]
@@ -313,6 +323,8 @@ class Page:
             for extra in ("verify", "canceled"):
                 if info.get(extra):
                     item[extra] = info[extra]
+            if info["sent"] < self._newest.get(info["endpoint"], 0):
+                item["superseded"] = True
             out.append(item)
         return out
 

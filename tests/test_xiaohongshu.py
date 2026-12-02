@@ -21,6 +21,7 @@ from social_listening_pipeline.platforms.xiaohongshu.collector import (
     PageText,
     XiaohongshuCollector,
     check_api,
+    said_more,
 )
 from social_listening_pipeline.throttle import Throttle
 
@@ -127,6 +128,29 @@ def test_cards_of_both_shapes_keep_only_video_notes():
         {"id": a, "noteCard": {"type": "video"}}, "乱的",
     ]
     assert xhs.card_refs(cards) == [(a, "T1"), (b, "T2")]
+
+
+def test_same_note_seen_twice_keeps_its_place_and_whichever_token_came():
+    """首屏给的卡片没带访问凭证、筛选后又给了带凭证的同一条：位置按先来的，凭证用后来的补上。"""
+    a, b, n = "a" * 24, "b" * 24, "1" * 24
+    cards = [
+        {"id": a, "noteCard": {"type": "video"}},  # 页面里的形状，没带凭证
+        {"id": b, "xsecToken": "TB", "noteCard": {"type": "video"}},
+        {"id": a, "model_type": "note", "xsec_token": "TA", "note_card": {"type": "video"}},
+        {"note_id": b, "xsec_token": "晚到的", "type": "video"},  # 已经有凭证的不换
+        {"id": int(n), "noteCard": {"type": "video"}},  # 编号是数字还是文字，都是同一条
+        {"note_id": n, "xsec_token": "TN", "type": "video"},
+    ]
+    assert xhs.card_refs(cards) == [(a, "TA"), (b, "TB"), (n, "TN")]
+    c, page = make()
+    page.sites["/search_result"] = {
+        "state": {"search": cards[:1]},
+        "api": [api("/v1/search/notes", {"items": cards[2:3], "has_more": False})],
+    }
+    page.sites[f"/explore/{a}"] = note_site(entry(noteId=a))
+    assert c.refs_for_topic("贵州考公", 5) == [f"https://www.xiaohongshu.com/explore/{a}"]
+    c.fetch(c.refs_for_topic("贵州考公", 5)[0])
+    assert page.opened[-1].endswith(f"/explore/{a}?xsec_token=TA&xsec_source=pc_search")
 
 
 # ---------- 假的浏览器页面 ----------
@@ -1112,16 +1136,93 @@ def test_search_without_the_filter_waits_for_the_reply_while_scrolling():
     assert page.asked[-1] == ("/search/notes", SCROLL_WAIT)
 
 
-def test_replies_arriving_together_are_all_taken_before_stopping():
+def _mixed_up(order):
+    both = [api("/v1/search/notes", {"items": search_cards(["b" * 24]), "has_more": False}),
+            api("/v1/search/notes", {"items": search_cards(["c" * 24]), "has_more": True})]
+    return both[::order]
+
+
+@pytest.mark.parametrize("order", [1, -1])
+def test_replies_arriving_together_that_disagree_do_not_end_the_listing(order):
+    """同一批里一个说到底了、一个说还有：都收下，接着滚去确认，不让「到底了」抢先收场。"""
     c, page = make()
     page.sites["/search_result"] = {
         "api": [api("/v1/search/notes", {"items": search_cards(["a" * 24]), "has_more": True})],
-        "on_scroll": [[api("/v1/search/notes", {"items": search_cards(["b" * 24]),
-                                                "has_more": False}),
-                       api("/v1/search/notes", {"items": search_cards(["c" * 24]),
-                                                "has_more": True})]],
+        "on_scroll": [_mixed_up(order),
+                      [api("/v1/search/notes", {"items": search_cards(["d" * 24]),
+                                                "has_more": False})]],
     }
-    assert len(c.refs_for_topic("贵州考公", 9)) == 3 and len(page.scrolls) == 1
+    assert len(c.refs_for_topic("贵州考公", 9)) == 4 and len(page.scrolls) == 2
+    page.sites["/search_result"]["on_scroll"] = [_mixed_up(order)]
+    with pytest.raises(CollectError, match="没有取全"):  # 确认不了就报错，不把三条当全部
+        c.refs_for_topic("贵州考公", 9)
+
+
+@pytest.mark.parametrize("order", [1, -1])
+def test_stale_mixed_reply_saying_the_end_cannot_cut_the_filtered_search_short(order):
+    """首屏A、还有更多；点筛选后同一批里回来两个：混排的旧请求（空的、到底了）和
+    筛选的新请求（B、还有更多）。下一次滚动取得到C，不能停在A、B。"""
+    c, page = make()
+    stale = api("/v1/search/notes", {"items": [], "has_more": False})
+    fresh = api("/v1/search/notes", {"items": search_cards(["b" * 24]), "has_more": True})
+    page.sites["/search_result"] = {
+        "api": [api("/v1/search/notes", {"items": search_cards(["a" * 24]), "has_more": True})],
+        "filter": [stale, fresh][::order],
+        "on_scroll": [[api("/v1/search/notes", {"items": search_cards(["c" * 24]),
+                                                "has_more": False})]],
+    }
+    refs = c.refs_for_topic("贵州考公", 9)
+    assert [r.rsplit("/", 1)[1][0] for r in refs] == ["a", "b", "c"] and len(page.scrolls) == 1
+
+
+def _old(reply):
+    return {**reply, "superseded": True}  # 浏览器说：页面后来又往这个接口发了新请求
+
+
+def test_end_of_list_from_a_request_the_page_has_moved_on_from_does_not_count():
+    """旧请求说的「到底了」单独回来时（新请求的结果还在路上、或早已收下）也不作数。"""
+    end = _old(api("/v1/search/notes", {"items": [], "has_more": False}))
+    fresh = api("/v1/search/notes", {"items": search_cards(["b" * 24]), "has_more": True})
+    last = api("/v1/search/notes", {"items": search_cards(["c" * 24]), "has_more": False})
+    first = api("/v1/search/notes", {"items": search_cards(["a" * 24]), "has_more": True})
+    # 点了之后旧的先到：接着等新的
+    c, page = make()
+    page.sites["/search_result"] = {"api": [first], "late": [end], "filter": [],
+                                    "on_scroll": [[last]]}
+    real, polls = page.responses, []
+
+    def slow(part, settle=0.5, wait=0.0):
+        if "pick-video" in page.actions and not page.scrolls:
+            polls.append(1)
+            if len(polls) == 2:
+                page._queue.append(fresh)
+        return real(part, settle, wait)
+
+    page.responses = slow
+    refs = c.refs_for_topic("贵州考公", 9)
+    assert [r.rsplit("/", 1)[1][0] for r in refs] == ["a", "b", "c"] and len(polls) == 2
+    # 新的先到、旧的滚动时才到，这一下还没滚出东西：再滚
+    c, page = make()
+    page.sites["/search_result"] = {"api": [first], "filter": [fresh], "late_on_scroll": [end],
+                                    "on_scroll": [[], [last]]}
+    refs = c.refs_for_topic("贵州考公", 9)
+    assert [r.rsplit("/", 1)[1][0] for r in refs] == ["a", "b", "c"] and len(page.scrolls) == 2
+
+
+def test_what_a_batch_of_replies_says_about_more():
+    def r(more, old=False):
+        reply = api("/v1/search/notes", {"items": []} if more is None else {"has_more": more})
+        return _old(reply) if old else reply
+
+    assert said_more([]) is None and said_more([r(None)]) is None
+    assert said_more([r(False)]) is False and said_more([r(True)]) is True
+    assert said_more([r(False), r(True)]) is True and said_more([r(True), r(False)]) is True
+    assert said_more([r(False, old=True)]) is None  # 上一轮的「到底了」不作数
+    assert said_more([r(True, old=True)]) is True  # 上一轮的「还有更多」仍是一句承诺
+    assert said_more([r(False, old=True), r(True)]) is True
+    # 连着翻了两页、一起回来：前一页说还有、最新一页说到底了，就是到底了
+    assert said_more([r(True, old=True), r(False)]) is False
+    assert said_more([r(False), r(True, old=True)]) is False
 
 
 def test_late_mixed_reply_without_has_more_keeps_the_promise_of_more():
@@ -1193,10 +1294,13 @@ def test_late_risk_reply_arriving_while_scrolling_after_the_filter_stops_everyth
         c.refs_for_topic("贵州考公", 5)
 
 
-# ---------- 点了筛选之后：被页面取消的请求不算失败，别的照旧 ----------
+# ---------- 点了筛选之后：被新请求顶掉的旧请求不算失败，别的照旧 ----------
 
+# 页面换了筛选条件：自己把上一个请求取消了（canceled），改发了新的（superseded）
 CANCELED = {"url": "https://edith.xiaohongshu.com/api/sns/web/v1/search/notes", "status": 0,
-            "json": None, "canceled": True}  # 页面换了筛选条件，自己把上一个请求取消了
+            "json": None, "canceled": True, "superseded": True}
+# 只是被取消、后面没有新请求：页面自己等超时了（实测AbortSignal.timeout报的也是canceled）
+TIMED_OUT = {k: v for k, v in CANCELED.items() if k != "superseded"}
 FAILED = {"url": "https://edith.xiaohongshu.com/api/sns/web/v1/search/notes", "status": 500,
           "json": None}
 FILTERED = [api("/v1/search/notes", {"items": search_cards(["b" * 24]), "has_more": True})]
@@ -1228,6 +1332,10 @@ def test_request_the_page_canceled_after_the_click_does_not_break_the_search(whe
     (FAILED, "状态500"),
     ({**FAILED, "status": 0}, "状态0"),  # 没发成，但不是页面自己取消的
     ({**FAILED, "status": 200}, "读不出来"),
+    (TIMED_OUT, "状态0"),  # 取消了，但没有新请求顶上来：是超时，不是换了查询条件
+    ({**FAILED, "status": 0, "superseded": True}, "状态0"),  # 后面有新请求，但它是自己断的
+    ({**CANCELED, "status": 500}, "状态500"),  # 收到500之后才中止的：还是500
+    ({**TIMED_OUT, "status": 502}, "状态502"),
 ])
 def test_request_that_really_failed_after_the_click_is_still_an_error(when, filtered, bad, word):
     c, page = make()
@@ -1282,11 +1390,16 @@ def test_canceled_reply_alone_does_not_end_the_wait_for_filtered_results():
 def test_skipping_canceled_requests_is_opt_in_and_never_hides_a_blocking_signal():
     with pytest.raises(CollectError, match="状态0"):
         check_api([CANCELED])  # 别处照旧：请求没发成不能当成没有数据
-    assert check_api([CANCELED], skip_canceled=True) == []
+    assert check_api([CANCELED], skip_replaced=True) == []
+    assert check_api([{**CANCELED, "status": 200}], skip_replaced=True) == []  # 响应头到了才被顶掉
     with pytest.raises(RiskControl):
-        check_api([{**CANCELED, "verify": "102"}], skip_canceled=True)
+        check_api([{**CANCELED, "verify": "102"}], skip_replaced=True)
     with pytest.raises(CollectError, match="状态500"):
-        check_api([FAILED], skip_canceled=True)
+        check_api([FAILED], skip_replaced=True)
+    with pytest.raises(CollectError, match="状态0"):
+        check_api([TIMED_OUT], skip_replaced=True)  # 光有「取消」不够
+    with pytest.raises(CollectError, match="状态500"):
+        check_api([{**CANCELED, "status": 500}], skip_replaced=True)  # HTTP报错先认
 
 
 # ---------- 页面提示：平台写的才算，用户写的不算 ----------

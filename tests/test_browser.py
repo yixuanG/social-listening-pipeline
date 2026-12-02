@@ -303,6 +303,14 @@ def inner_site():
             if "slow" in self.path:
                 time.sleep(1)  # 慢到来得及被页面取消
             body = b'{"ok": 1}' if self.path.startswith("/api/") else INNER_PAGE.encode()
+            if "broken" in self.path:  # 报错的响应头先到，内容拖着不给完
+                self.send_response(500)
+                self.send_header("Content-Length", "100")
+                self.end_headers()
+                self.wfile.write(b"x")
+                self.wfile.flush()
+                time.sleep(1)
+                return
             self.send_response(200)
             if not self.path.startswith("/api/"):
                 self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -342,6 +350,35 @@ def test_real_browser_scrolls_the_inner_area_and_waits_for_the_slow_reply(inner_
         got = page.responses("/search/notes", settle=0, wait=3)
         assert [(r["url"].rsplit("?", 1)[1], r["status"], r.get("canceled"), r["json"])
                 for r in got] == [("slow", 0, True, None)]
+        assert "superseded" not in got[0]  # 光是取消，后面没有新请求顶上来
+
+        def seen(script, n=1):
+            page.evaluate(script)
+            got = []
+            for _ in range(5):
+                got += page.responses("/search/notes", settle=0.2, wait=3)
+                if len(got) >= n:
+                    break
+            return {r["url"].rsplit("?", 1)[1]: (r["status"], r.get("canceled"),
+                                                 r.get("superseded")) for r in got}
+
+        # 页面自己等超时、收到报错后中止下载：浏览器报的同样是「取消」，但后面没有新请求
+        assert seen("fetch('/api/search/notes?slow', {signal: AbortSignal.timeout(150)})"
+                    ".catch(() => {})") == {"slow": (0, True, None)}
+        assert seen("(() => { const c = new AbortController();"
+                    " fetch('/api/search/notes?broken', {signal: c.signal})"
+                    ".then(r => r.text()).catch(() => {});"
+                    " setTimeout(() => c.abort(), 300); })()") == {"broken": (500, True, None)}
+        # 换查询条件：取消旧的、发新的。旧的才带「被新请求顶掉」的记号，新的没有
+        assert seen("(() => { const c = new AbortController();"
+                    " fetch('/api/search/notes?slow', {signal: c.signal}).catch(() => {});"
+                    " setTimeout(() => { c.abort(); fetch('/api/search/notes?new'); }, 150); })()",
+                    n=2) == {"slow": (0, True, True), "new": (200, None, None)}
+        # 别的接口发了新请求不算顶掉它
+        assert seen("(() => { const c = new AbortController();"
+                    " fetch('/api/search/notes?slow', {signal: c.signal}).catch(() => {});"
+                    " setTimeout(() => { c.abort(); fetch('/api/other'); }, 150); })()"
+                    ) == {"slow": (0, True, None)}
 
 
 # 页面卡住时读平台的提示。每行：页面上的一段内容 → 该判成什么（None=不是被拦）、
@@ -404,6 +441,26 @@ PROMPTS = [
      "</style>", None, "", "今日上限"),
     (f'<div class="feeds-container">{CARD}<script type="application/json">{{"msg": "今日上限"}}'
      "</script></div>", None, "", "今日上限"),
+    # 用户内容的外层没有自己的盒子（display:contents），字照样显示着：照样算用户写的，只减一遍
+    ('<span class="note-text" style="display:contents"><span class="note-text">安全验证</span>'
+     "</span>", None, "", "安全验证"),
+    ('<div class="comment-item" style="display:contents">滑块好难</div><p>请拖动滑块</p>',
+     RiskControl, "滑块", ""),
+    ('<div style="display:none"><span class="note-text" style="display:contents">滑块</span></div>'
+     "<p>请拖动滑块</p>", RiskControl, "滑块", ""),  # 没显示的不拿来抵，外层没盒子也一样
+    # 一行字中间夹着透明的字：眼睛看到的是连着的，按连着的读；透明的那几个字不算
+    ('<p>安全<span style="opacity:0">×</span>验证</p>', RiskControl, "安全验证", "×"),
+    ('<p>安全<span style="opacity:0;transition:all 1s">×<b>y</b></span>验证</p>',
+     RiskControl, "安全验证", "×"),
+    ('<p>请通过<i style="opacity:0">滑块</i>验证，滑块在下方</p>', RiskControl, "请通过验证", ""),
+    ('<p>访问<span style="opacity:0">频繁</span></p>', None, "访问", "访问频繁"),
+    ('<span class="note-text">教你过安全<span style="opacity:0">×</span>验证</span>',
+     None, "", "安全验证"),  # 用户内容里夹着透明的字：连起来之后仍是用户写的
+    # 整块透明的：把上下隔成两行，不是一句话
+    ('<div>访问<div style="opacity:0">×</div>频繁</div>', None, "", "访问频繁"),
+    # display:contents的元素没有盒子，opacity对它不起作用：字是显示着的
+    ('<p><span style="display:contents;opacity:0">访问频繁</span></p>',
+     RiskControl, "访问频繁", ""),
 ]
 
 
@@ -435,7 +492,8 @@ def test_real_browser_reads_the_platforms_prompts_and_not_what_users_wrote(inner
                 got = type(e)
             if got is not kind or (has and not text.has(has)) or (has_not and text.has(has_not)):
                 wrong.append((html, got, text.page, text.skip))
-            if page.evaluate("document.documentElement.outerHTML") != before:
+            if (page.evaluate("document.documentElement.outerHTML") != before
+                    or page.evaluate("document.adoptedStyleSheets.length") != 0):
                 wrong.append((html, "读提示时改动了页面"))
         assert wrong == []
 
@@ -490,3 +548,22 @@ def test_request_the_page_canceled_is_told_apart_from_one_that_failed(monkeypatc
     got = {r["url"][-4:]: r for r in page.responses("/api/", settle=0)}
     assert got["gone"]["status"] == 0 and got["gone"]["canceled"] is True
     assert got["down"]["status"] == 0 and "canceled" not in got["down"]
+
+
+def test_reply_overtaken_by_a_newer_request_to_the_same_api_is_marked(monkeypatch):
+    def ask(rid, url):
+        return {"method": "Network.requestWillBeSent", "params": {
+            "requestId": rid, "request": {"url": url, "method": "POST"}}}
+
+    page = scripted_page(monkeypatch, [])
+    page._on_event(ask("old", "http://x/api/search/notes?a=1"))
+    page._on_event(ask("else", "http://x/api/user/me"))
+    page._on_event(done("old", errorText="net::ERR_ABORTED", canceled=True))
+    page._on_event(ask("new", "http://x/api/search/notes?a=2"))  # 取消在前、新请求在后也认得出
+    page._on_event(done("new"))
+    page._on_event(done("else"))
+    got = {r["url"].rsplit("/", 1)[1]: r.get("superseded") for r in page.responses("/api/", 0)}
+    assert got == {"notes?a=1": True, "notes?a=2": None, "me": None}
+    page._on_event(ask("last", "http://x/api/search/notes?a=3"))
+    page._on_event(done("last"))
+    assert "superseded" not in page.responses("/api/", settle=0)[0]  # 前面的读走了也不影响

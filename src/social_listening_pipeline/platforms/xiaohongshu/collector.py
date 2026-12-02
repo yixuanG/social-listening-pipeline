@@ -93,25 +93,64 @@ _STATE = "(() => {{ const s = window.__INITIAL_STATE__ || {{}};" \
 
 
 # 页面上显示着的字，外加其中「不算数」的那几块各自的字，交给PageText去对词。
-# 两样都让浏览器自己读（innerText）：哪些字显示着、怎么连成行、空格怎么算，以浏览器为准，
-# 这里不自己拼。不算数的是用户写的内容（笔记卡片、笔记正文、评论）和全透明的元素；
-# 只取最外面一层（免得里外各算一遍），本身没在显示的不取（整页的字里本来就没有它）。
+# 两样都让浏览器自己读（innerText），而且是同一次、同一个样子下读的：哪些字显示着、怎么连成行、
+# 空格怎么算，都以浏览器为准，这里不自己拼，也不另拿一套规则去猜哪个元素显示着。
+# 不算数的有两种：
+# - 用户写的内容（笔记卡片、笔记正文、评论）和整块透明的元素：各自成行，词不会跨到它外面去，
+#   把它的字单独读出来，由PageText按次数减掉。只取最外面一层（免得里外各算一遍）。
+#   它的字进没进整页的字，看它里面有没有排出来的东西（display:none的没有；display:contents的
+#   自己没有盒子、里面的字照样排出来，要算）；排出来之后哪些字不显示，仍由innerText说了算。
+# - 夹在一行字中间的透明元素（「安全<透明的×>验证」，眼睛看到的是「安全验证」）：减次数对不上，
+#   得让它从这行字里消失。读之前临时挂一张样式表把它设成visibility:hidden（不占字、不动排版），
+#   读完撤掉。样式表挂在document.adoptedStyleSheets上，不碰页面的元素和属性。
+#   （display:contents的元素没有盒子，opacity对它不起作用，不算透明。）
 _PROMPT_TEXT = r"""(() => {
   const body = document.body;
   if (!body) return {page: '', skip: []};
   const mine = '.note-item, .comment-item, #detail-desc, .note-text';
   const skip = new Set(body.querySelectorAll(mine));
-  for (const el of body.querySelectorAll('*'))
-    if (parseFloat(getComputedStyle(el).opacity) === 0) skip.add(el);
-  const shown = el => typeof el.checkVisibility === 'function'
-    ? el.checkVisibility() : el.getClientRects().length > 0;
-  const out = [];
-  for (const el of skip) {
-    let p = el.parentElement;
-    while (p && !skip.has(p)) p = p.parentElement;
-    if (!p && shown(el) && el.innerText) out.push(el.innerText);
+  const inline = [];
+  for (const el of body.querySelectorAll('*')) {
+    const style = getComputedStyle(el);
+    if (parseFloat(style.opacity) !== 0 || style.display === 'contents') continue;
+    if (/^(inline|ruby)/.test(style.display)) inline.push(el); else skip.add(el);
   }
-  return {page: body.innerText || '', skip: out};
+  const path = el => {
+    const steps = [];
+    for (; el && el !== document.documentElement; el = el.parentElement) {
+      let n = 1;
+      for (let s = el.previousElementSibling; s; s = s.previousElementSibling) n++;
+      steps.unshift(':nth-child(' + n + ')');
+    }
+    return [':root', ...steps].join('>');
+  };
+  const laidOut = el => {
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    return range.getClientRects().length > 0;
+  };
+  const read = () => {
+    const out = [];
+    for (const el of skip) {
+      let p = el.parentElement;
+      while (p && !skip.has(p)) p = p.parentElement;
+      if (!p && laidOut(el) && el.innerText) out.push(el.innerText);
+    }
+    return {page: body.innerText || '', skip: out};
+  };
+  if (!inline.length) return read();
+  const before = [...document.adoptedStyleSheets];
+  try {
+    const sheet = new CSSStyleSheet();
+    for (const el of inline) {
+      const p = path(el);
+      sheet.insertRule(p + ',' + p + ' *{visibility:hidden!important;transition:none!important}');
+    }
+    document.adoptedStyleSheets = [...before, sheet];
+    return read();
+  } finally {
+    document.adoptedStyleSheets = before;
+  }
 })()"""
 
 
@@ -119,8 +158,9 @@ class PageText:
     """页面上平台自己写的字里有没有某个词。
 
     不去拼「去掉用户内容之后的文字」，只数次数：整页显示着的字里这个词出现几次，
-    减去用户写的内容（和全透明的元素）里出现的几次，还有剩就是平台写的。
+    减去用户写的内容（和整块透明的元素）里出现的几次，还有剩就是平台写的。
     这样标题、评论里的「安全验证」不会被当成平台在拦人，卡片外面的「访问频繁」也漏不掉。
+    两边的字是浏览器同一次读出来的（见_PROMPT_TEXT），减的那几块都是整页的字里原样有的。
     """
 
     def __init__(self, raw: Any) -> None:
@@ -155,13 +195,16 @@ class PageLike(Protocol):
 
 
 def check_api(responses: list[dict[str, Any]], logged_in: bool = True,
-              skip_canceled: bool = False) -> list[dict[str, Any]]:
+              skip_replaced: bool = False) -> list[dict[str, Any]]:
     """页面自己发的接口请求有没有被拦、有没有失败。有就抛出，不让调用方把缺了的当成没有。
 
     返回可以放心用的那些响应。没登录时，有的接口会回「无登录信息」（实测代码-101）：
     这不是出错，只是这一项游客看不到，把它滤掉；已登录时收到它说明登录失效了。
-    skip_canceled：被页面自己取消的请求不算失败，滤掉（风控、登录信号照样先认）。
-    只在我们点了筛选之后用：页面换查询条件时会把还没回来的上一个请求取消掉。
+    skip_replaced：被新请求顶掉的旧请求不算失败，滤掉。只在我们点了筛选之后用：
+    页面换查询条件时会把还没回来的上一个请求取消掉，改发一个新的。要两样证据都在才算：
+    页面取消了它（canceled），而且页面已经又往同一个接口发了更新的请求（superseded）。
+    光有「取消」不够：页面自己等超时、收到出错的响应后中止下载，浏览器报的也是取消。
+    风控、登录信号和HTTP报错都先认，轮不到这条豁免。
     """
     usable = []
     for r in responses:
@@ -178,9 +221,11 @@ def check_api(responses: list[dict[str, Any]], logged_in: bool = True,
             continue
         if status == 401 or code in LOGIN_CODES or code in NEED_LOGIN_CODES:
             raise LoginRequired(f"小红书登录已过期。{HOW_TO_LOGIN}")
-        if skip_canceled and r.get("canceled"):
+        if isinstance(status, int) and status >= 400:  # 先于「取消」：收到报错后才中止的也是报错
+            raise CollectError(f"小红书接口请求失败（状态{status}）")
+        if skip_replaced and r.get("canceled") and r.get("superseded"):
             continue
-        if not isinstance(status, int) or status == 0 or status >= 400:
+        if not isinstance(status, int) or status == 0:
             raise CollectError(f"小红书接口请求失败（状态{status}）")
         if not isinstance(body, dict):
             raise CollectError("小红书接口的回应读不出来")
@@ -188,6 +233,24 @@ def check_api(responses: list[dict[str, Any]], logged_in: bool = True,
             raise CollectError(f"小红书接口报错：代码{code} {str(body.get('msg') or '')[:60]}")
         usable.append(r)
     return usable
+
+
+def said_more(responses: list[dict[str, Any]]) -> bool | None:
+    """一批列表接口的响应合起来看：平台说还有更多（True）、说到底了（False），还是没说（None）。
+
+    翻到哪了以页面最新发出的那个请求为准。后面又发了新请求的（superseded）是上一轮的，
+    比如点筛选之前发的混排请求：它说「到底了」不作数，它说「还有更多」仍当一句承诺记着
+    （宁可多滚一次去确认）。同一批里说法打架时也按还有更多算，接着滚去确认：
+    不让一句「到底了」抢先收场。之后滚不出东西会报错，不会悄悄少给。
+    """
+    latest, older = [], []
+    for r in responses:
+        more = (r["json"].get("data") or {}).get("has_more")
+        if isinstance(more, bool):
+            (older if r.get("superseded") else latest).append(more)
+    if latest:
+        return any(latest)
+    return True if any(older) else None
 
 
 class XiaohongshuCollector:
@@ -271,7 +334,7 @@ class XiaohongshuCollector:
 
     def _scroll_for(self, part: str, selectors: tuple[str, ...], take, enough,
                     must_finish: bool, strict: bool | None = None,
-                    reply_wait: float = 0.0, skip_canceled: bool = False) -> None:
+                    reply_wait: float = 0.0, skip_replaced: bool = False) -> None:
         """一边往下滚一边收页面发出的接口响应，直到平台说没有更多了，或已经够了。
 
         must_finish：平台明确说过还有更多、却连着几次滚不出新的时，算不算失败。
@@ -297,17 +360,14 @@ class XiaohongshuCollector:
             got = self.page.responses(part, wait=reply_wait)
             self.throttle.mark()
             self._check_page()
-            got = check_api(got, self.logged_in, skip_canceled)
-            done = False
+            got = check_api(got, self.logged_in, skip_replaced)
             for r in got:  # 一批里的都收下再看到没到底
-                data = r["json"].get("data") or {}
-                take(data)
-                if data.get("has_more") is False:
-                    done = True
-                elif data.get("has_more") is True and strict is not None:
-                    must_finish = strict
-            if done:
+                take(r["json"].get("data") or {})
+            more = said_more(got)
+            if more is False:
                 return
+            if more is True and strict is not None:
+                must_finish = strict
             idle = 0 if got else idle + 1
         if must_finish:
             raise CollectError(f"滚了{MAX_SCROLLS}次还没到底，列表没有取全")
@@ -349,16 +409,7 @@ class XiaohongshuCollector:
 
         返回（可能还有更多，平台明确说了还有更多）。一个响应都没有时是（True, False）。
         """
-        got = check_api(self.page.responses(part), self.logged_in)
-        more, told = True, False
-        for r in got:
-            data = r["json"].get("data") or {}
-            take(data)
-            if data.get("has_more") is False:
-                more, told = False, False
-            elif data.get("has_more") is True:
-                told = more
-        return more, told
+        return self._read_replies(check_api(self.page.responses(part), self.logged_in), take)
 
     def refs_for_topic(self, topic: str, limit: int) -> list[str]:
         """按关键词搜视频笔记，取前limit条。
@@ -377,7 +428,7 @@ class XiaohongshuCollector:
         clicked = False
         if cards and more:  # 混排第一屏就到底了的话，筛不筛都一样
             clicked, got = self._only_videos()
-            more, told = self._read_search_replies(got, take, more, told)
+            more, told = self._read_replies(got, take, more, told)
         if not cards and more and not told:
             self._check_page()
             self._check_blocked_text()
@@ -388,7 +439,7 @@ class XiaohongshuCollector:
             self._scroll_for(
                 "/search/notes", ("",), take,
                 lambda: len(card_refs(cards)) >= limit, must_finish=told, strict=True,
-                reply_wait=SCROLL_WAIT, skip_canceled=clicked,
+                reply_wait=SCROLL_WAIT, skip_replaced=clicked,
             )
         self._check_page()  # 双保险：前面每一步拿到结果后都已查过，这里再看一眼
         return self._remember(card_refs(cards), "pc_search")[:limit]
@@ -405,33 +456,30 @@ class XiaohongshuCollector:
             if got:
                 self.throttle.mark()  # 首屏结果晚到：下一个动作从这时起隔开
                 self._check_page()  # 结果到了的同时也可能跳走了
-                return self._read_search_replies(got, take)
+                return self._read_replies(got, take)
             if cards:
                 return True, False
         return True, False
 
     @staticmethod
-    def _read_search_replies(got: list[dict[str, Any]], take, more: bool = True,
-                             told: bool = False) -> tuple[bool, bool]:
-        """把一批搜索接口响应里的卡片收下，返回更新后的（可能还有更多，平台明确说了还有更多）。
+    def _read_replies(got: list[dict[str, Any]], take, more: bool = True,
+                      told: bool = False) -> tuple[bool, bool]:
+        """把一批列表接口响应里的卡片收下，返回更新后的（可能还有更多，平台明确说了还有更多）。
 
-        响应里没写has_more的，不改传进来的判断。
+        这一批合起来没说有没有更多的（见said_more），不改传进来的判断。
         """
         for r in got:
-            data = r["json"].get("data") or {}
-            take(data)
-            if data.get("has_more") is False:
-                more, told = False, False
-            elif data.get("has_more") is True:
-                told = more
-        return more, told
+            take(r["json"].get("data") or {})
+        said = said_more(got)
+        return (more, told) if said is None else (said, said)
 
     def _only_videos(self) -> tuple[bool, list[dict[str, Any]]]:
         """点「视频」筛选。返回（点了没有, 这期间回来的搜索结果）。
 
         点了之后等一等平台按筛选重新给的结果，等到（或等够了）再往下走；
         等到结果之后才记下请求时刻，免得接下来的第一次滚动不隔开就发。
-        点了之后，页面会把还没回来的上一个请求取消掉：这种不算失败。别的失败照样报错。
+        点了之后，页面会把还没回来的上一个请求取消掉、改发新的：这种不算失败（见check_api）。
+        别的失败照样报错。只等到旧请求的结果时接着等：筛选后翻到哪了，要新请求来说。
         """
         self.throttle.wait()
         got: list[dict[str, Any]] = []
@@ -453,10 +501,11 @@ class XiaohongshuCollector:
             for _ in range(SEARCH_READY_POLLS):
                 self._check_page()
                 new = check_api(self.page.responses("/search/notes", wait=1.0),
-                                self.logged_in, skip_canceled=True)
-                if new:
+                                self.logged_in, skip_replaced=True)
+                got += new
+                if any(not r.get("superseded") for r in new):
                     self._check_page()
-                    return True, got + new
+                    return True, got
             self._check_page()  # 最后一轮没等到结果时也可能刚好跳走了
             return True, got
         finally:
