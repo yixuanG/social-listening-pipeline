@@ -215,7 +215,7 @@ def card_refs(cards: list[dict[str, Any]]) -> list[tuple[str, str]]:
             continue  # 搜索结果里夹着的推荐词、直播卡片
         inner = get(card, "noteCard", "note_card") or {}
         note_id = get(card, "noteId", "note_id", "id") or get(inner, "noteId", "note_id")
-        kind = get(card, "type") or get(inner, "type")
+        kind = get(inner, "type") or get(card, "type")  # 里层的笔记类型说了算
         token = get(card, "xsecToken", "xsec_token") or get(inner, "xsecToken", "xsec_token")
         if note_id and kind == "video" and _BARE.fullmatch(str(note_id)):
             if all(note_id != seen for seen, _ in out):

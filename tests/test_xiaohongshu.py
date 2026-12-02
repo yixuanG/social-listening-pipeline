@@ -138,6 +138,7 @@ class FakePage:
         self.scrolls: list[str] = []
         self.now: dict = {}
         self._queue: list[dict] = []
+        self.actions: list[str] = []
 
     def goto(self, url):
         self.opened.append(url)
@@ -169,18 +170,34 @@ class FakePage:
             return state.get("search")
         if "userInfo" in expression:
             return None if self.now.get("bare") else {"guest": self.guest}
+        # 搜索页的「视频」筛选。filter：None=页面上没有筛选（默认），"no-panel"=面板没出来，
+        # 一个接口响应列表=点上了，平台按筛选重新给的结果
+        if "no-filter" in expression:
+            self.actions.append("open-filter")
+            return "no-filter" if self.now.get("filter") is None else "opened"
+        if "no-panel" in expression:
+            self.actions.append("pick-video")
+            f = self.now.get("filter")
+            if isinstance(f, str):
+                return f
+            self._queue = [r for r in self._queue if "/search/notes" not in r["url"]] + list(f)
+            return "clicked"
         raise AssertionError(expression)
 
-    def responses(self, part):
+    def responses(self, part, settle=0.5, wait=0.0):
         got = [r for r in self._queue if part in r["url"]]
         self._queue = [r for r in self._queue if part not in r["url"]]
         return got
+
+    def wait(self, seconds):
+        self.actions.append(f"wait {seconds}")
 
     def scroll(self, selector="", pixels=1600):
         self.scrolls.append(selector)
         # 一轮里两种版式的评论区各滚一下，只有头一个真的能滚出东西
         if selector != ".comments-container" and self.now["on_scroll"]:
             self._queue += self.now["on_scroll"].pop(0)
+        return self.now.get("moves", True)
 
 
 class Counting(Throttle):
@@ -711,3 +728,115 @@ def test_login_says_whether_it_worked_and_closes_the_window(cli_env, monkeypatch
     assert cli.main(["login", "xiaohongshu"]) == 0
     out = capsys.readouterr().out
     assert "还没有登录上" in out and "已登录" in out and opened.closed == 2
+
+
+# ---------- 搜索：只要视频、不悄悄少给（2026-12-02实测问题） ----------
+
+def search_cards(ids, kind="video"):
+    return [{"id": i, "model_type": "note", "xsec_token": "T", "note_card": {"type": kind}}
+            for i in ids]
+
+
+def test_search_switches_to_the_video_filter_when_it_can():
+    v = [f"{n:024x}" for n in range(1, 6)]
+    c, page = make()
+    page.sites["/search_result"] = {
+        "api": [api("/v1/search/notes", {"items": search_cards(["9" * 24], "normal")
+                                          + search_cards(v[:1]), "has_more": True})],
+        "filter": [api("/v1/search/notes", {"items": search_cards(v[1:4]), "has_more": True})],
+    }
+    refs = c.refs_for_topic("贵州考公", 3)
+    assert [r.rsplit("/", 1)[1] for r in refs] == v[1:4]  # 筛选后的结果，混排那批不要了
+    assert page.actions == ["open-filter", "wait 1.0", "pick-video"] and page.scrolls == []
+
+
+@pytest.mark.parametrize("filter_state", [None, "no-panel", "no-option"])
+def test_search_falls_back_to_mixed_results_without_the_filter(filter_state):
+    v = [f"{n:024x}" for n in range(1, 4)]
+    c, page = make()
+    page.sites["/search_result"] = {
+        "api": [api("/v1/search/notes", {"items": search_cards(v[:1]), "has_more": True})],
+        "on_scroll": [[api("/v1/search/notes", {"items": search_cards(v[1:]), "has_more": True})]],
+        "filter": filter_state,
+    }
+    assert len(c.refs_for_topic("贵州考公", 3)) == 3 and len(page.scrolls) == 1
+
+
+@pytest.mark.parametrize("moves, word", [(False, "页面滚不动"), (True, "没有新的结果")])
+def test_search_that_cannot_go_on_although_more_was_promised_is_an_error(moves, word):
+    """以前会悄悄返回首屏那几条（14:09「贵州考公」要100条只给了1条）。"""
+    c, page = make()
+    page.sites["/search_result"] = {
+        "api": [api("/v1/search/notes", {"items": search_cards(["a" * 24]), "has_more": True})],
+        "moves": moves,
+    }
+    with pytest.raises(CollectError, match=word):
+        c.refs_for_topic("贵州考公", 100)
+
+
+@pytest.mark.parametrize("text, kind", [
+    ("搜索次数已达今日上限", RiskControl),
+    ("Security Verification", RiskControl),
+    ("登录后查看搜索结果", LoginRequired),
+])
+def test_search_stuck_on_a_blocking_page_says_why(text, kind):
+    c, page = make()
+    page.sites["/search_result"] = {
+        "api": [api("/v1/search/notes", {"items": search_cards(["a" * 24]), "has_more": True})],
+        "text": text,
+    }
+    with pytest.raises(kind):
+        c.refs_for_topic("贵州考公", 100)
+
+
+def test_search_page_with_nothing_at_all_is_not_an_empty_result():
+    c, page = make()
+    page.sites["/search_result"] = {}
+    with pytest.raises(CollectError, match="没有读到结果"):
+        c.refs_for_topic("贵州考公", 20)
+    page.sites["/search_result"] = {"text": "登录后查看搜索结果"}
+    with pytest.raises(LoginRequired):
+        c.refs_for_topic("贵州考公", 20)
+
+
+def test_search_the_platform_says_is_empty_is_empty():
+    c, page = make()
+    page.sites["/search_result"] = {"api": [api("/v1/search/notes", {"items": [],
+                                                                     "has_more": False})]}
+    assert c.refs_for_topic("没人搜的词", 20) == [] and page.actions == []
+
+
+def test_verification_page_that_appears_late_is_caught_while_waiting():
+    c, page = make()
+    page.sites["/search_result"] = {}
+    real = page.responses
+
+    def late_bounce(part, settle=0.5, wait=0.0):
+        page.now["url"] = "https://www.xiaohongshu.com/website-login/captcha?x=1"
+        return real(part)
+
+    page.responses = late_bounce
+    with pytest.raises(RiskControl):
+        c.refs_for_topic("贵州考公", 20)
+
+
+@pytest.mark.parametrize("response, kind", [
+    ({"status": 406, "json": {}}, RiskControl),
+    ({"status": 200, "json": {"code": 300017}}, RiskControl),
+    ({"status": 200, "json": {"code": 300031}}, RiskControl),
+    ({"status": 200, "json": {"code": -1, "msg": "搜索次数已达今日上限"}}, RiskControl),
+    ({"status": 461, "json": None, "verify": "102"}, RiskControl),
+    ({"status": 200, "json": {"code": 0, "data": {}}, "verify": "102"}, RiskControl),
+    ({"status": 200, "json": {"code": -1, "msg": "参数错误"}}, CollectError),
+])
+def test_more_kinds_of_blocked_replies_are_recognised(response, kind):
+    with pytest.raises(kind):
+        check_api([{"url": "x", **response}])
+
+
+def test_inner_note_type_decides_even_if_the_card_has_its_own_type():
+    from social_listening_pipeline.platforms.xiaohongshu import card_refs
+
+    card = {"id": "a" * 24, "type": "note", "note_card": {"type": "video"}}
+    assert card_refs([card]) == [("a" * 24, "")]
+

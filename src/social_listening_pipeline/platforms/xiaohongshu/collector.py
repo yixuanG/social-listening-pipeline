@@ -35,15 +35,49 @@ from . import (
 )
 
 HOW_TO_LOGIN = "请运行 cpipe login xiaohongshu，在打开的窗口里用小号登录。"
-RISK_STATUS = {403, 429, 461, 471}
-RISK_CODES = {300011, 300012, 300013, 300015}  # 账号异常、网络异常、访问频繁、环境异常
+RISK_STATUS = {403, 406, 429, 461, 471}
+# 账号异常、网络异常、访问频繁、环境异常；300017、300031也是频控（Spider_XHS、MediaCrawler的记录）
+RISK_CODES = {300011, 300012, 300013, 300015, 300017, 300031}
 LOGIN_CODES = {-100}  # 登录已过期
 NEED_LOGIN_CODES = {-101}  # 无登录信息：这一项要登录才给
-RISK_TEXT = ("请通过验证", "访问频繁", "安全验证", "滑块", "操作频繁")
+# 代码-1是笼统的失败，带着这些字时是被限了（比如「搜索次数已达今日上限」）
+LIMIT_WORDS = ("上限", "频繁", "限制", "验证", "异常")
+RISK_TEXT = ("请通过验证", "访问频繁", "安全验证", "滑块", "操作频繁", "安全限制", "访问频次异常",
+             "请求太频繁", "今日上限", "账号异常", "Security Verification", "Requests too frequent")
+LOGIN_TEXT = ("登录后查看搜索结果",)
 GONE_TEXT = ("笔记不存在", "已被删除", "已删除", "内容不存在", "违规", "仅作者可见", "私密笔记")
 NO_ACCESS_TEXT = ("暂时无法浏览",)
 MAX_SCROLLS = 300
 IDLE_SCROLLS = 3
+SCROLL_WAIT = 3.0  # 滚动后最多等多久接口回来（一回来就往下走）
+SEARCH_READY_POLLS = 8  # 搜索页打开后，最多看几轮（每轮最多等1秒）首屏结果到没到
+
+# 搜索页「筛选 → 笔记类型 → 视频」。按看得见的文字找，不按位置找（界面改版时位置先变）。
+# 做法参照xpzouying/xiaohongshu-mcp和jackwener/OpenCLI。第一步把筛选面板呼出来：
+_OPEN_FILTER = """(() => {
+  const f = document.querySelector(
+    '.search-layout__top .filter, .filter.ai-chat-filter, div.filter');
+  if (!f) return 'no-filter';
+  for (const t of ['mouseover', 'mouseenter', 'mousemove'])
+    f.dispatchEvent(new MouseEvent(t, {bubbles: true}));
+  return 'opened';
+})()"""
+# 第二步在面板里点「视频」：
+_PICK_VIDEO = """(() => {
+  const panel = document.querySelector('div.filter-panel, .filter-panel');
+  if (!panel) return 'no-panel';
+  const visible = e => e.offsetParent !== null;
+  for (const group of panel.querySelectorAll('div.filters, .filters')) {
+    if (!(group.innerText || '').includes('笔记类型')) continue;
+    for (const opt of group.querySelectorAll('*')) {
+      if (opt.children.length === 0 && (opt.innerText || '').trim() === '视频' && visible(opt)) {
+        (opt.closest('.tags, .tag, span, div') || opt).click();
+        return 'clicked';
+      }
+    }
+  }
+  return 'no-option';
+})()"""
 EXPIRY_MARGIN = 120
 COMMENT_BOXES = (".note-scroller", ".comments-container")  # 不同版式下评论区在哪一层
 
@@ -62,8 +96,11 @@ class PageLike(Protocol):
     def url(self) -> str: ...
     def eval_json(self, expression: str) -> Any: ...
     def text(self) -> str: ...
-    def responses(self, part: str) -> list[dict[str, Any]]: ...
-    def scroll(self, selector: str = "", pixels: int = 1600) -> None: ...
+    def responses(
+        self, part: str, settle: float = 0.5, wait: float = 0.0
+    ) -> list[dict[str, Any]]: ...
+    def scroll(self, selector: str = "", pixels: int = 1600) -> bool | None: ...
+    def wait(self, seconds: float) -> None: ...
 
 
 def check_api(responses: list[dict[str, Any]], logged_in: bool = True) -> list[dict[str, Any]]:
@@ -78,6 +115,11 @@ def check_api(responses: list[dict[str, Any]], logged_in: bool = True) -> list[d
         code = body.get("code") if isinstance(body, dict) else None
         if status in RISK_STATUS or code in RISK_CODES:
             raise RiskControl(f"小红书风控：接口返回{status}，代码{code}")
+        if r.get("verify"):
+            raise RiskControl(f"小红书风控：要求过验证（{str(r['verify'])[:20]}）")
+        msg = str(body.get("msg") or "") if isinstance(body, dict) else ""
+        if code == -1 and any(w in msg for w in LIMIT_WORDS):
+            raise RiskControl(f"小红书风控：{msg[:60]}")
         if code in NEED_LOGIN_CODES and not logged_in:
             continue
         if status == 401 or code in LOGIN_CODES or code in NEED_LOGIN_CODES:
@@ -127,6 +169,9 @@ class XiaohongshuCollector:
         for word in RISK_TEXT:
             if word in text:
                 raise RiskControl(f"小红书风控：页面提示「{word}」")
+        for word in LOGIN_TEXT:
+            if word in text:
+                raise LoginRequired(f"小红书要求登录：页面提示「{word}」。{HOW_TO_LOGIN}")
         return text
 
     def _go(self, url: str) -> str:
@@ -180,18 +225,21 @@ class XiaohongshuCollector:
         strict给了的话，滚的过程中平台一旦说了还有更多，must_finish就改成strict。
         """
         idle = 0
+        moved = None
         for _ in range(MAX_SCROLLS):
             if enough():
                 return
             if idle >= IDLE_SCROLLS:
                 if must_finish:
+                    self._check_page()
                     self._check_blocked_text()
-                    raise CollectError("平台说还有更多，但往下滚不出来，列表没有取全")
+                    why = "页面滚不动" if moved is False else "滚了也没有新的结果回来"
+                    raise CollectError(f"平台说还有更多，但{why}，列表没有取全")
                 return
             self.throttle.wait()
-            for selector in selectors:
-                self.page.scroll(selector)
-            got = self.page.responses(part)
+            moves = [self.page.scroll(selector) for selector in selectors]
+            moved = None if all(m is None for m in moves) else any(bool(m) for m in moves)
+            got = self.page.responses(part, wait=SCROLL_WAIT)
             self.throttle.mark()
             self._check_page()
             got = check_api(got, self.logged_in)
@@ -254,24 +302,79 @@ class XiaohongshuCollector:
         return more, told
 
     def refs_for_topic(self, topic: str, limit: int) -> list[str]:
-        """按关键词搜，只留视频笔记，取前limit条。
+        """按关键词搜视频笔记，取前limit条。
 
-        不去点页面上的「视频」筛选（那个界面改得勤），而是照默认结果往下翻、把图文滤掉。
+        先试着点页面上的「筛选 → 笔记类型 → 视频」，这样每一页都是视频，翻得少；
+        点不到（界面改了、面板没出来）就照默认的图文视频混排往下翻、把图文滤掉。
+        平台说还有更多、却滚不出来时报错，不把半份结果当成全部（被限流时常常是这样）。
         """
         self._need_login("按关键词搜索")
         self._go(f"{self.origin}/search_result?keyword={quote(topic)}&source=web_explore_feed")
-        cards = list(self._state("un(s.search && s.search.feeds)") or [])
-        more, _ = self._take_first(
-            "/search/notes", lambda d: cards.extend(d.get("items") or []))
-        if not cards:
+        cards: list[dict[str, Any]] = []
+        take = lambda d: cards.extend(d.get("items") or [])  # noqa: E731
+        more, told = self._search_first_screen(cards, take)
+        if cards and more:  # 混排第一屏就到底了的话，筛不筛都一样
+            switched = self._only_videos()
+            if switched is not None:
+                cards.clear()
+                more, told = self._read_search_replies(switched, take)
+        if not cards and more:
             self._check_blocked_text()
+            raise CollectError(
+                "搜索页没有读到结果，也没有收到平台「没有结果」的确认（可能还没加载出来，或被拦了）"
+            )
         if more:
-            # 搜索不要求取到底：要的只是前limit条，滚不出更多就用已有的
             self._scroll_for(
-                "/search/notes", ("",), lambda d: cards.extend(d.get("items") or []),
-                lambda: len(card_refs(cards)) >= limit, must_finish=False,
+                "/search/notes", ("",), take,
+                lambda: len(card_refs(cards)) >= limit, must_finish=told, strict=True,
             )
         return self._remember(card_refs(cards), "pc_search")[:limit]
+
+    def _search_first_screen(self, cards: list, take) -> tuple[bool, bool]:
+        """等搜索页的首屏结果到齐。返回（可能还有更多，平台明确说了还有更多）。
+
+        页面内嵌的结果一开始可能是空的，接口要过一会儿才回来，所以多看几轮。
+        """
+        cards.extend(self._state("un(s.search && s.search.feeds)") or [])
+        for _ in range(SEARCH_READY_POLLS):
+            self._check_page()  # 验证页常常在打开后几秒才跳过去
+            got = check_api(self.page.responses("/search/notes", wait=1.0), self.logged_in)
+            if got:
+                return self._read_search_replies(got, take)
+            if cards:
+                return True, False
+        return True, False
+
+    @staticmethod
+    def _read_search_replies(got: list[dict[str, Any]], take) -> tuple[bool, bool]:
+        more, told = True, False
+        for r in got:
+            data = r["json"].get("data") or {}
+            take(data)
+            if data.get("has_more") is False:
+                more, told = False, False
+            elif data.get("has_more") is True:
+                told = more
+        return more, told
+
+    def _only_videos(self) -> list[dict[str, Any]] | None:
+        """点「视频」筛选。点上了、而且平台按筛选重新给了结果，返回那批接口响应；否则None。"""
+        self.throttle.wait()
+        try:
+            if self.page.eval_json(_OPEN_FILTER) != "opened":
+                return None
+            self.page.wait(1.0)
+            picked = self.page.eval_json(_PICK_VIDEO)
+        finally:
+            self.throttle.mark()
+        if picked != "clicked":
+            return None
+        for _ in range(SEARCH_READY_POLLS):
+            self._check_page()
+            got = check_api(self.page.responses("/search/notes", wait=1.0), self.logged_in)
+            if got:
+                return got
+        return None
 
     def _remember(self, refs: list[tuple[str, str]], source: str) -> list[str]:
         urls = []

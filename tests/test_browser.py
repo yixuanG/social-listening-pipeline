@@ -252,3 +252,78 @@ def test_failed_launch_leaves_no_browser_process_behind(tmp_path, monkeypatch):
     with pytest.raises(browser.BrowserError, match="还没启动好"):
         browser.launch("假浏览器", tmp_path / "p", timeout=1.5)
     assert started and started[0].poll() is not None  # 已经确实退出，不会占着资料目录
+
+
+def test_verification_marks_in_reply_headers_are_kept():
+    peer = Peer([
+        reply(1), reply(2),
+        event("Network.requestWillBeSent", requestId="r1",
+              request={"url": "http://x/api/a", "method": "POST"}),
+        event("Network.responseReceived", requestId="r1",
+              response={"status": 461, "headers": {"Verifytype": "102", "Verifyuuid": "u"}}),
+        event("Network.loadingFinished", requestId="r1"),
+        reply(3, {"result": {"value": "ok"}}),
+        reply(4, {"body": "{}"}),
+    ])
+    page = browser.Page(browser.WebSocket(peer.url))
+    assert page.evaluate("1") == "ok"
+    peer.go.set()
+    got = page.responses("/api/a", settle=0.05)
+    assert got[0]["verify"] == "102" and got[0]["status"] == 461
+
+
+# 整页固定不能滚、内容在里面一层滚（小红书新版搜索页就是这样）；筛选面板要先呼出来
+INNER_PAGE = """<!doctype html><html><body style="margin:0;height:100vh;overflow:hidden">
+<div class="filter">筛选</div>
+<div class="filter-panel" style="display:none"><div class="filters"><span>笔记类型</span>
+<div class="tags"><span>不限</span></div>
+<div class="tags"><span id="v">视频</span></div></div></div>
+<div class="wrapper" style="height:90vh;overflow-y:auto"><div style="height:5000px">x</div></div>
+<script>
+document.querySelector('.filter').addEventListener('mouseover', () => {
+  document.querySelector('.filter-panel').style.display = 'block'; });
+document.getElementById('v').addEventListener('click', () => fetch('/api/search/notes?video'));
+document.querySelector('.wrapper').addEventListener('scroll', () => {
+  if (!window.done) { window.done = 1; setTimeout(() => fetch('/api/search/notes?p2'), 800); } });
+</script></body></html>"""
+
+
+@pytest.fixture
+def inner_site():
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            body = b'{"ok": 1}' if self.path.startswith("/api/") else INNER_PAGE.encode()
+            self.send_response(200)
+            if not self.path.startswith("/api/"):
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{server.server_port}"
+    server.shutdown()
+    server.server_close()
+
+
+@pytest.mark.skipif(_binary() is None, reason="没有可用的浏览器，或在自动检查环境里")
+def test_real_browser_scrolls_the_inner_area_and_waits_for_the_slow_reply(inner_site, tmp_path):
+    from social_listening_pipeline.platforms.xiaohongshu.collector import _OPEN_FILTER, _PICK_VIDEO
+
+    with browser.launch(_binary(), tmp_path / "profile", headless=True) as b:
+        page = b.page
+        page.goto(inner_site + "/search", settle=0.3)
+        assert page.scroll() is True  # 整页滚不动，找到里面那层滚了
+        assert page.responses("/search/notes", settle=0) == []  # 接口0.8秒后才发
+        got = page.responses("/search/notes", settle=0, wait=3)
+        assert [r["url"].rsplit("?", 1)[1] for r in got] == ["p2"]
+        assert page.eval_json(_OPEN_FILTER) == "opened"
+        page.wait(0.3)
+        assert page.eval_json(_PICK_VIDEO) == "clicked"
+        got = page.responses("/search/notes", settle=0, wait=3)
+        assert [r["url"].rsplit("?", 1)[1] for r in got] == ["video"]
+
