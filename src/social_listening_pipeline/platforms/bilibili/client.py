@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import http.cookiejar
 import json
 import shutil
@@ -9,6 +10,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -17,10 +19,23 @@ from ... import runner
 from ...errors import ItemUnavailable, LoginRequired, RiskControl
 from ...throttle import Throttle
 
+# 所有请求（包括交给yt-dlp的）都用同一个浏览器标识，和导出登录信息的那个浏览器对得上。
+# 同一份登录信息几分钟内换好几种浏览器、好几个版本，容易被风控打高分。
 USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    "(KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"
 )
+HOME = "https://www.bilibili.com"
+
+# 网页版接口的签名（WBI）。做法见bilibili-API-collect的docs/misc/sign/wbi.md，
+# yt-dlp的BilibiliBaseIE._sign_wbi也是同一套。密钥从nav接口取，每天会换，缓存一小时。
+MIXIN_KEY_ENC_TAB = (
+    46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35, 27, 43, 5, 49,
+    33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13, 37, 48, 7, 16, 24, 55, 40,
+    61, 26, 17, 0, 1, 60, 51, 30, 4, 22, 25, 54, 21, 56, 59, 6, 63, 57, 62, 11,
+    36, 20, 34, 44, 52,
+)
+WBI_KEY_TTL = 3600
 
 # yt-dlp的退出码对风控和单条失效都是1，只能看报错文本。先判风控。
 RISK_MARKERS = (
@@ -75,6 +90,28 @@ def classify_ytdlp_failure(stderr: str) -> Exception:
     return CollectError(tail[-300:])
 
 
+def mixin_key(img_key: str, sub_key: str) -> str:
+    raw = img_key + sub_key
+    return "".join(raw[i] for i in MIXIN_KEY_ENC_TAB)[:32]
+
+
+def wbi_query(params: dict[str, Any], key: str, wts: int) -> str:
+    """给参数加上wts和w_rid签名，返回可以直接拼到网址后面的查询串。
+
+    签名算的和真正发出去的是同一个字符串：参数按名字排序，值里去掉!'()*，
+    用%20而不是+编码空格（和网页里的encodeURIComponent一致）。
+    """
+    signed = {k: "".join(c for c in str(v) if c not in "!'()*") for k, v in params.items()}
+    signed["wts"] = str(wts)
+    query = urllib.parse.urlencode(sorted(signed.items()), quote_via=urllib.parse.quote)
+    w_rid = hashlib.md5((query + key).encode("utf-8")).hexdigest()
+    return f"{query}&w_rid={w_rid}"
+
+
+def _key_from_url(url: str) -> str:
+    return url.rsplit("/", 1)[-1].split(".", 1)[0]
+
+
 class _Abandoned(Exception):
     """这次请求已经被放手了（超时或收到停止请求），不要再往下做。"""
 
@@ -100,6 +137,8 @@ class Client:
         self.cookies_file = cookies_file if cookies_file and cookies_file.exists() else None
         self.throttle = throttle
         self.tmp_root = tmp_root
+        self._jar: http.cookiejar.MozillaCookieJar | None = None
+        self._wbi: tuple[str, float] | None = None  # (拼好的密钥, 取到的时刻)
         tmp_root.mkdir(parents=True, exist_ok=True)
         tmp_root.chmod(0o700)
         # 上次如果被强行杀掉，可能留下cookie副本，启动时清掉
@@ -123,6 +162,7 @@ class Client:
             "yt-dlp", "--ignore-config", "--no-progress",
             "--retries", "0", "--fragment-retries", "0", "--extractor-retries", "0",
             "--sleep-requests", f"{self.throttle.pick():.1f}",
+            "--user-agent", USER_AGENT,  # 不让yt-dlp每次随机换一个Windows版浏览器标识
         ]
         with tempfile.TemporaryDirectory(prefix="cpipe-cookies-", dir=self.tmp_root) as tmp:
             if self.cookies_file:
@@ -188,16 +228,58 @@ class Client:
             raise CollectError(f"网络错误：{err}") from err
         return box["body"].decode("utf-8", errors="replace")
 
-    def get_json(self, url: str, timeout: float = 20) -> dict[str, Any]:
-        """请求B站的JSON接口。"""
-        jar = http.cookiejar.MozillaCookieJar()
-        if self.cookies_file:
-            jar.load(str(self.cookies_file), ignore_discard=True, ignore_expires=True)
+    def _cookie_jar(self) -> http.cookiejar.MozillaCookieJar:
+        """登录信息只读一次，之后同一次运行里都用这一份。
+
+        服务器中途下发的cookie会留在这里，后面的请求接着带上，和浏览器一样；
+        但不写回cookies.txt。
+        """
+        if self._jar is None:
+            self._jar = http.cookiejar.MozillaCookieJar()
+            if self.cookies_file:
+                self._jar.load(str(self.cookies_file), ignore_discard=True, ignore_expires=True)
+        return self._jar
+
+    def wbi_key(self) -> str:
+        if self._wbi and time.monotonic() - self._wbi[1] < WBI_KEY_TTL:
+            return self._wbi[0]
+        img = self.get_json("https://api.bilibili.com/x/web-interface/nav").get("wbi_img") or {}
+        img_key, sub_key = _key_from_url(img.get("img_url", "")), _key_from_url(
+            img.get("sub_url", ""))
+        if len(img_key + sub_key) < 64:
+            raise CollectError("nav接口没有给出签名密钥（wbi_img）")
+        self._wbi = (mixin_key(img_key, sub_key), time.monotonic())
+        return self._wbi[0]
+
+    def forget_wbi_key(self) -> None:
+        self._wbi = None
+
+    def get_wbi_json(self, url: str, params: dict[str, Any], **kw: Any) -> dict[str, Any]:
+        """请求需要签名的网页版接口。取密钥本身也是一次请求，之后照常隔开再发。"""
+        cached = self._wbi is not None
+        key = self.wbi_key()
+        if not cached:
+            self.throttle.wait()
+        return self.get_json(f"{url}?{wbi_query(params, key, int(time.time()))}", **kw)
+
+    def get_json(
+        self, url: str, timeout: float = 20, referer: str = f"{HOME}/", origin: str = HOME,
+    ) -> dict[str, Any]:
+        """请求B站的JSON接口。请求头照着浏览器里页面发的接口请求来。"""
         redirects = _WaitBeforeRedirect(self.throttle)
-        opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar), redirects)
-        req = urllib.request.Request(
-            url, headers={"User-Agent": USER_AGENT, "Referer": "https://www.bilibili.com/"}
+        opener = urllib.request.build_opener(
+            urllib.request.HTTPCookieProcessor(self._cookie_jar()), redirects
         )
+        req = urllib.request.Request(url, headers={
+            "User-Agent": USER_AGENT,
+            "Referer": referer,
+            "Origin": origin,
+            "Accept": "application/json, text/plain, */*",
+            "Accept-Language": "zh-CN,zh;q=0.9",
+            "Sec-Fetch-Site": "same-site",
+            "Sec-Fetch-Mode": "cors",
+            "Sec-Fetch-Dest": "empty",
+        })
         try:
             try:
                 body = self._fetch(opener, req, timeout)
@@ -225,4 +307,8 @@ class Client:
             raise ItemUnavailable(f"返回码{code} {data.get('message', '')}")
         if code != 0:
             raise CollectError(f"返回码{code} {data.get('message', '')}")
-        return data.get("data") or {}
+        payload = data.get("data") or {}
+        if isinstance(payload, dict) and payload.get("v_voucher"):
+            # 返回码是0，但给的是一张「要人机验证」的凭证而不是数据
+            raise RiskControl("B站风控：要求人机验证（v_voucher）")
+        return payload

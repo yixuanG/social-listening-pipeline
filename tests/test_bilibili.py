@@ -153,9 +153,10 @@ def test_comments_stop_at_top_n_and_page_end(monkeypatch, collector):
     v = bilibili.normalize_video(info())
     calls = []
 
-    def page(url):
+    def page(url, **kw):
         pn = int(url.split("pn=")[1].split("&")[0])
         calls.append(pn)
+        assert kw["referer"] == f"https://www.bilibili.com/video/{v.video_id}/"
         return {"replies": [
             {"rpid": pn * 100 + i, "root": 0, "like": 1, "content": {"message": "x"}}
             for i in range(20)
@@ -164,7 +165,7 @@ def test_comments_stop_at_top_n_and_page_end(monkeypatch, collector):
     monkeypatch.setattr(c.client, "get_json", page)
     assert len(c.comments(v, 50)) == 50 and calls == [1, 2, 3]
     calls.clear()
-    monkeypatch.setattr(c.client, "get_json", lambda url: calls.append(1) or {"replies": [
+    monkeypatch.setattr(c.client, "get_json", lambda url, **kw: calls.append(1) or {"replies": [
         {"rpid": 1, "root": 0, "content": {"message": "x"}}]})
     assert len(c.comments(v, 50)) == 1 and calls == [1]
 
@@ -538,59 +539,186 @@ def test_abandoned_request_does_not_follow_a_later_redirect(tmp_path, monkeypatc
     assert hits == ["/a"]
 
 
-def _search_client(monkeypatch, tmp_path, stderrs):
-    """真实的Client和Throttle（假时钟），只把yt-dlp换成按顺序给出的结果。"""
+# ---- 搜索：带签名的网页版接口 ----
+
+def test_wbi_signature_matches_published_example():
+    """bilibili-API-collect文档docs/misc/sign/wbi.md里的样例。"""
+    key = client_mod.mixin_key("7cd084941338484aae1ad9425b84077c",
+                               "4932caff0ff746eab6f01bf08b70ac45")
+    assert key == "ea1db124af3c7062474693fa704f4ff8"
+    assert client_mod.wbi_query({"foo": "114", "bar": "514", "zab": 1919810}, key, 1702204169) == (
+        "bar=514&foo=114&wts=1702204169&zab=1919810&w_rid=8f6f2b5b3d485fe1886cec6a0be8c5d4")
+
+
+def test_wbi_query_encodes_space_as_percent20_and_drops_reserved_chars():
+    q = client_mod.wbi_query({"keyword": "贵州 考公!'()*"}, "k" * 32, 1)
+    assert "+" not in q and "%20" in q and "%21" not in q and "%28" not in q
+    assert q.startswith("keyword=%E8%B4%B5%E5%B7%9E%20%E8%80%83%E5%85%AC&wts=1&w_rid=")
+
+
+NAV = {"wbi_img": {"img_url": "https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png",
+                   "sub_url": "https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png"}}
+
+
+def _hit(bvid, kind="video"):
+    return {"type": kind, "bvid": bvid, "arcurl": f"http://www.bilibili.com/video/{bvid}"}
+
+
+class FakeApi:
+    """替掉Client.get_json：按顺序给出搜索结果，记下每次请求；像真的一样在请求后打点。"""
+
+    def __init__(self, client, pages):
+        self.client, self.pages, self.calls = client, list(pages), []
+
+    def __call__(self, url, timeout=20, referer="", origin=""):
+        self.calls.append((url, referer, origin))
+        self.client.throttle.mark()
+        if "/x/web-interface/nav" in url:
+            return NAV
+        out = self.pages.pop(0)
+        if isinstance(out, Exception):
+            raise out
+        return out
+
+    def searches(self):
+        return [c for c in self.calls if "/wbi/search/type" in c[0]]
+
+
+def _search_setup(monkeypatch, tmp_path, pages):
     cookies = tmp_path / "cookies.txt"
     cookies.write_text("# Netscape HTTP Cookie File\n")
-    slept, now, calls = [], [0.0], []
+    slept, now = [], [0.0]
 
     def sleep(s):
         slept.append(s)
         now[0] += s
 
-    def fake_run(args, timeout=0, **kw):
-        calls.append(args)
-        now[0] += 10  # 请求本身花满最长间隔：漏了throttle.mark()就会少等，必然失败
-        err = stderrs.pop(0)
-        if err:
-            return runner.Result(1, "", err)
-        return runner.Result(0, json.dumps({"entries": [
-            {"url": "https://www.bilibili.com/video/BV13x41117TL"}]}), "")
-
-    monkeypatch.setattr(runner, "run", fake_run)
     c = Client(cookies, Throttle(3, 10, sleep=sleep, clock=lambda: now[0]), tmp_path / "tmp")
-    return BilibiliCollector(c), calls, slept
+    api = FakeApi(c, pages)
+    monkeypatch.setattr(c, "get_json", api)
+    retry_waits = []
+    monkeypatch.setattr(runner, "sleep", lambda s: retry_waits.append(s))
+    return BilibiliCollector(c), api, slept, retry_waits
 
 
-E412 = "ERROR: 关键词: Unable to download JSON metadata: HTTP Error 412: Precondition Failed\n"
+def test_topic_search_uses_signed_api_and_returns_bv_links(monkeypatch, tmp_path):
+    pages = [
+        {"numPages": 3, "result": [_hit("BV1aa411c7aa"), _hit("BV1bb411c7bb"),
+                                   _hit("x", "ketang"), _hit("BV1aa411c7aa")]},
+        {"numPages": 3, "result": [_hit("BV1cc411c7cc"), _hit("BV1dd411c7dd")]},
+    ]
+    c, api, slept, _ = _search_setup(monkeypatch, tmp_path, pages)
+    refs = c.refs_for_topic("贵州 考公", 3)
+    assert refs == ["https://www.bilibili.com/video/BV1aa411c7aa/",
+                    "https://www.bilibili.com/video/BV1bb411c7bb/",
+                    "https://www.bilibili.com/video/BV1cc411c7cc/"]
+    assert all(c.video_id_of(r) for r in refs)  # 库里已有的视频可以不发请求就跳过
+    first, second = api.searches()
+    assert "w_rid=" in first[0] and "wts=" in first[0] and "search_type=video" in first[0]
+    assert "keyword=%E8%B4%B5%E5%B7%9E%20%E8%80%83%E5%85%AC" in first[0] and "page=1" in first[0]
+    assert "page=2" in second[0]
+    assert first[1].startswith("https://search.bilibili.com/") and first[2] == (
+        "https://search.bilibili.com")
+    assert len([x for x in api.calls if "/nav" in x[0]]) == 1  # 签名密钥只取一次
+    # 取密钥之后、每翻一页之前都隔开（假时钟里请求本身不花时间，所以每次都要等满3～10秒）
+    assert len(slept) == 2 and all(3 <= s <= 10 for s in slept)
 
 
-def test_topic_search_resends_after_412_with_full_gap(monkeypatch, tmp_path):
-    """B站搜索时好时坏：被412拦住后隔一个完整间隔再发。"""
-    c, calls, slept = _search_client(monkeypatch, tmp_path, [E412, ""])
-    assert c.refs_for_topic("考研", 5) == ["https://www.bilibili.com/video/BV13x41117TL"]
-    assert len(calls) == 2
-    # 第一次搜索前不等；重发前从上次请求结束算起等满3～10秒
-    assert len(slept) == 1 and 3 <= slept[0] <= 10
+def test_topic_search_stops_at_last_page_or_empty_page(monkeypatch, tmp_path):
+    c, api, _, _ = _search_setup(monkeypatch, tmp_path, [
+        {"numPages": 1, "result": [_hit("BV1aa411c7aa")]}])
+    assert len(c.refs_for_topic("考研", 100)) == 1 and len(api.searches()) == 1
+    c, api, _, _ = _search_setup(monkeypatch, tmp_path, [
+        {"numPages": 5, "result": [_hit("BV1aa411c7aa")]}, {"numPages": 5, "result": []}])
+    assert len(c.refs_for_topic("考研", 100)) == 1 and len(api.searches()) == 2
 
 
-def test_topic_search_gives_up_after_three_412s(monkeypatch, tmp_path):
-    from social_listening_pipeline.platforms.bilibili import collector as mod
+def test_topic_search_retries_412_once_after_long_wait_with_fresh_key(monkeypatch, tmp_path):
+    c, api, _, retry_waits = _search_setup(monkeypatch, tmp_path, [
+        RiskControl("B站风控：HTTP 412"), {"numPages": 1, "result": [_hit("BV1aa411c7aa")]}])
+    assert len(c.refs_for_topic("考研", 5)) == 1
+    assert len(api.searches()) == 2
+    assert len(retry_waits) == 1 and 20 <= retry_waits[0] <= 40
+    assert len([x for x in api.calls if "/nav" in x[0]]) == 2  # 重试前换了一遍签名密钥
 
-    c, calls, slept = _search_client(monkeypatch, tmp_path, [E412] * mod.SEARCH_TRIES)
+
+def test_topic_search_stops_after_second_412(monkeypatch, tmp_path):
+    c, api, _, retry_waits = _search_setup(monkeypatch, tmp_path, [
+        RiskControl("B站风控：HTTP 412"), RiskControl("B站风控：HTTP 412")])
     with pytest.raises(RiskControl):
         c.refs_for_topic("考研", 5)
-    assert len(calls) == mod.SEARCH_TRIES
-    assert len(slept) == mod.SEARCH_TRIES - 1 and all(3 <= s <= 10 for s in slept)
+    assert len(api.searches()) == 2 and len(retry_waits) == 1
 
 
-@pytest.mark.parametrize("stderr, kind", [
-    ("ERROR: [BiliBili] x: rejected by server (352)\n", RiskControl),   # 验证码
-    ("ERROR: 关键词: HTTP Error 429: Too Many Requests\n", RiskControl),  # 限流
-    ("ERROR: 关键词: Unable to download JSON metadata: HTTP Error 500\n", CollectError),
+@pytest.mark.parametrize("err", [
+    RiskControl("B站风控：返回码-352 风控校验失败"),
+    RiskControl("B站风控：返回码-412 请求被拦截"),
+    RiskControl("B站风控：要求人机验证（v_voucher）"),
+    RiskControl("B站风控：HTTP 429"),
+    CollectError("返回码-500 服务器错误"),
 ])
-def test_topic_search_does_not_resend_other_failures(monkeypatch, tmp_path, stderr, kind):
-    c, calls, _ = _search_client(monkeypatch, tmp_path, [stderr, ""])
-    with pytest.raises(kind):
+def test_topic_search_does_not_retry_other_failures(monkeypatch, tmp_path, err):
+    c, api, _, retry_waits = _search_setup(monkeypatch, tmp_path, [err])
+    with pytest.raises(type(err)):
         c.refs_for_topic("考研", 5)
-    assert len(calls) == 1
+    assert len(api.searches()) == 1 and retry_waits == []
+
+
+# ---- 请求头、登录信息、人机验证 ----
+
+def test_get_json_sends_browser_headers_and_keeps_server_cookies(tmp_path):
+    seen = []
+
+    def handler(h):
+        seen.append(dict(h.headers))
+        body = b'{"code": 0, "data": {"ok": 1}}'
+        h.send_response(200)
+        if len(seen) == 1:
+            h.send_header("Set-Cookie", "b_lsid=fresh; Path=/")
+        h.send_header("Content-Length", str(len(body)))
+        h.end_headers()
+        h.wfile.write(body)
+
+    srv = _serve(handler)
+    cookies = tmp_path / "cookies.txt"
+    cookies.write_text("# Netscape HTTP Cookie File\n"
+                       "127.0.0.1\tFALSE\t/\tFALSE\t4102444800\tSESSDATA\tabc\n")
+    c = Client(cookies, no_wait(), tmp_path / "tmp")
+    url = f"http://127.0.0.1:{srv.server_port}/x"
+    try:
+        c.get_json(url, referer="https://www.bilibili.com/video/BV1aa411c7aa/")
+        c.get_json(url)
+    finally:
+        srv.shutdown()
+    h = seen[0]
+    assert h["User-Agent"] == client_mod.USER_AGENT and "Mac OS X" in h["User-Agent"]
+    assert h["Referer"] == "https://www.bilibili.com/video/BV1aa411c7aa/"
+    assert h["Origin"] == "https://www.bilibili.com" and h["Accept-Language"].startswith("zh-CN")
+    assert h["Sec-Fetch-Mode"] == "cors" and "SESSDATA=abc" in h["Cookie"]
+    assert "b_lsid=fresh" in seen[1]["Cookie"]  # 服务器中途给的cookie，下一次请求带上
+    assert "b_lsid" not in cookies.read_text()  # 但不写回导出的登录信息
+
+
+def test_v_voucher_means_human_verification(tmp_path):
+    def handler(h):
+        body = b'{"code": 0, "data": {"v_voucher": "voucher_x"}}'
+        h.send_response(200)
+        h.send_header("Content-Length", str(len(body)))
+        h.end_headers()
+        h.wfile.write(body)
+
+    srv = _serve(handler)
+    c = Client(None, no_wait(), tmp_path / "tmp")
+    try:
+        with pytest.raises(RiskControl, match="v_voucher"):
+            c.get_json(f"http://127.0.0.1:{srv.server_port}/x")
+    finally:
+        srv.shutdown()
+
+
+def test_ytdlp_uses_the_same_user_agent(monkeypatch, tmp_path):
+    seen = []
+    monkeypatch.setattr(runner, "run", lambda args, timeout=0, **kw: (
+        seen.append(args) or runner.Result(0, "{}", "")))
+    Client(None, no_wait(), tmp_path / "tmp").ytdlp_json(["x"])
+    assert seen[0][seen[0].index("--user-agent") + 1] == client_mod.USER_AGENT

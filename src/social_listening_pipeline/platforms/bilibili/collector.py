@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import math
+import random
 import re
 import shutil
 import tempfile
 from pathlib import Path
+from urllib.parse import quote
 
+from ... import runner
 from ...errors import ItemUnavailable, LoginRequired, RiskControl
 from ...models import Comment, Video
 from ...pipeline import Fetched
@@ -45,7 +48,8 @@ def _canonical(ref: str) -> str:
     return f"https://www.bilibili.com/video/{m.group(1)}/" if m else ref
 
 
-SEARCH_TRIES = 3  # 搜索被412拦住时最多发几次（别的风控不重发），见refs_for_topic
+SEARCH_PAGE_SIZE = 20
+SEARCH_RETRY_WAIT = (20, 40)  # 搜索被412拦住后，隔多少秒再试那唯一一次
 
 
 class BilibiliCollector:
@@ -69,24 +73,51 @@ class BilibiliCollector:
         return self._video_urls(data)
 
     def refs_for_topic(self, topic: str, limit: int) -> list[str]:
-        """按关键词搜索，取前limit条。yt-dlp的搜索不能选排序方式。"""
+        """按关键词搜视频（综合排序），取前limit条。
+
+        不用yt-dlp的bilisearch：它打的是旧搜索接口，没有签名、不带来源页，浏览器标识还每次随机，
+        登录后大约每两三次就被412拦一次。这里照网页搜索页的做法，请求带签名的新接口
+        /x/web-interface/wbi/search/type，直接拿到BV号。
+        """
         self._need_login("按关键词搜索")
-        # 实测（2026-12-02）：登录后B站搜索接口时好时坏，同一条搜索连发几次，
-        # 大约每三次有一次直接回412，隔几秒再发就正常。yt-dlp自己的重试管不到这一步，
-        # 所以这里由我们重发：只限搜索这一个请求、只限412，最多发SEARCH_TRIES次，每次照常隔开；
-        # 次次都是412才当风控处理。验证码（352）、限流（429）等别的风控照旧一见就停，
-        # 其他请求也仍然一见风控就停。
-        for attempt in range(SEARCH_TRIES):
-            self.throttle.wait()
-            try:
-                data, _ = self.client.ytdlp_json(
-                    ["--flat-playlist", f"bilisearch{limit}:{topic}"]
-                )
+        urls: list[str] = []
+        page = 1
+        while len(urls) < limit:
+            if page > 1:
+                self.throttle.wait()
+            data = self._search_page(topic, page)
+            for item in data.get("result") or []:
+                bvid = item.get("bvid") if item.get("type", "video") == "video" else None
+                url = f"https://www.bilibili.com/video/{bvid}/" if bvid else ""
+                if url and url not in urls:
+                    urls.append(url)
+            if not data.get("result") or page >= int(data.get("numPages") or 0):
                 break
+            page += 1
+        return urls[:limit]
+
+    def _search_page(self, topic: str, page: int) -> dict:
+        """取一页搜索结果。
+
+        被HTTP 412拦住时只再试一次：先等SEARCH_RETRY_WAIT秒、换一遍签名密钥。
+        还是412就当风控整批停下，不在短时间里接着撞（那样只会延长封禁）。
+        别的风控（返回码-352、要求人机验证、429等）一律不重试。
+        """
+        params = {"search_type": "video", "keyword": topic, "page": page,
+                  "page_size": SEARCH_PAGE_SIZE, "order": "totalrank"}
+        for attempt in range(2):
+            try:
+                return self.client.get_wbi_json(
+                    "https://api.bilibili.com/x/web-interface/wbi/search/type", params,
+                    referer=f"https://search.bilibili.com/all?keyword={quote(topic)}",
+                    origin="https://search.bilibili.com",
+                )
             except RiskControl as e:
-                if "412" not in str(e) or attempt == SEARCH_TRIES - 1:
+                if "HTTP 412" not in str(e) or attempt == 1:
                     raise
-        return self._video_urls(data)
+                self.client.forget_wbi_key()
+                runner.sleep(random.uniform(*SEARCH_RETRY_WAIT))
+        raise AssertionError("不会走到这里")
 
     @staticmethod
     def _video_urls(data: dict) -> list[str]:
@@ -144,7 +175,9 @@ class BilibiliCollector:
                 self.throttle.wait()
             data = self.client.get_json(
                 "https://api.bilibili.com/x/v2/reply"
-                f"?pn={pn}&ps={COMMENTS_PAGE_SIZE}&oid={aid}&type=1&sort=2"
+                f"?pn={pn}&ps={COMMENTS_PAGE_SIZE}&oid={aid}&type=1&sort=2",
+                # 和在视频页里看评论时一样，来源页是这条视频
+                referer=f"https://www.bilibili.com/video/{video.video_id}/",
             )
             batch = normalize_comments(video.video_id, data.get("replies") or [])
             seen = {c.comment_id for c in out}
