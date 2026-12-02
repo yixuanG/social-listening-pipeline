@@ -657,7 +657,7 @@ def test_expired_wbi_key_is_fetched_again_and_followed_by_a_gap(monkeypatch, tmp
 
 
 def test_topic_search_stops_after_second_412(monkeypatch, tmp_path):
-    c, api, slept, retry_waits, _ = _search_setup(monkeypatch, tmp_path, [
+    c, api, _, retry_waits, _ = _search_setup(monkeypatch, tmp_path, [
         RiskControl("B站风控：HTTP 412"), RiskControl("B站风控：HTTP 412")])
     with pytest.raises(RiskControl):
         c.refs_for_topic("考研", 5)
@@ -672,7 +672,7 @@ def test_topic_search_stops_after_second_412(monkeypatch, tmp_path):
     CollectError("返回码-500 服务器错误"),
 ])
 def test_topic_search_does_not_retry_other_failures(monkeypatch, tmp_path, err):
-    c, api, slept, retry_waits, _ = _search_setup(monkeypatch, tmp_path, [err])
+    c, api, _, retry_waits, _ = _search_setup(monkeypatch, tmp_path, [err])
     with pytest.raises(type(err)):
         c.refs_for_topic("考研", 5)
     assert len(api.searches()) == 1 and retry_waits == []
