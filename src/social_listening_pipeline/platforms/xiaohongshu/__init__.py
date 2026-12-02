@@ -206,8 +206,10 @@ def card_refs(cards: list[dict[str, Any]]) -> list[tuple[str, str]]:
 
     卡片也有两种形状：页面里的{id, xsecToken, noteCard:{type}}，
     接口里的{note_id或id, xsec_token, type或note_card:{type}}。
+    同一条笔记出现几次只算一次，位置按头一次的；头一次没带访问凭证的，用后面带了的补上
+    （页面里的那份常常不带，接口里的才带；没有凭证后面打不开详情页）。
     """
-    out: list[tuple[str, str]] = []
+    out: dict[str, str] = {}  # 笔记编号（一律按文字比）→ 访问凭证
     for card in cards or []:
         if not isinstance(card, dict):
             continue
@@ -215,9 +217,9 @@ def card_refs(cards: list[dict[str, Any]]) -> list[tuple[str, str]]:
             continue  # 搜索结果里夹着的推荐词、直播卡片
         inner = get(card, "noteCard", "note_card") or {}
         note_id = get(card, "noteId", "note_id", "id") or get(inner, "noteId", "note_id")
-        kind = get(card, "type") or get(inner, "type")
+        kind = get(inner, "type") or get(card, "type")  # 里层的笔记类型说了算
         token = get(card, "xsecToken", "xsec_token") or get(inner, "xsecToken", "xsec_token")
-        if note_id and kind == "video" and _BARE.fullmatch(str(note_id)):
-            if all(note_id != seen for seen, _ in out):
-                out.append((str(note_id), str(token or "")))
-    return out
+        note_id = str(note_id or "")
+        if kind == "video" and _BARE.fullmatch(note_id):
+            out[note_id] = out.get(note_id) or str(token or "")
+    return list(out.items())

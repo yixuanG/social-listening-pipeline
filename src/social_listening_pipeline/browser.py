@@ -173,6 +173,8 @@ class Page:
         self._id = 0
         self._requests: dict[str, dict[str, Any]] = {}
         self._finished: list[str] = []
+        self._sent = 0  # 记下的请求按发出的先后编号
+        self._newest: dict[str, int] = {}  # 接口地址（不带参数）→ 发往它的最新一个请求的编号
         self._loaded = False
         self.call("Page.enable")
         self.call("Network.enable")
@@ -216,11 +218,23 @@ class Page:
         elif method == "Network.requestWillBeSent":
             request = p.get("request") or {}
             if self.track in request.get("url", "") and request.get("method") != "OPTIONS":
-                self._requests[rid] = {"url": request["url"], "status": 0}
+                self._sent += 1
+                endpoint = request["url"].split("?", 1)[0]
+                self._newest[endpoint] = self._sent
+                self._requests[rid] = {"url": request["url"], "status": 0,
+                                       "sent": self._sent, "endpoint": endpoint}
         elif method == "Network.responseReceived" and rid in self._requests:
-            self._requests[rid]["status"] = (p.get("response") or {}).get("status", 0)
+            response = p.get("response") or {}
+            self._requests[rid]["status"] = response.get("status", 0)
+            # 要求过验证时，有的网站（小红书）在响应头里带verifytype、verifyuuid
+            headers = {str(k).lower(): v for k, v in (response.get("headers") or {}).items()}
+            verify = headers.get("verifytype") or headers.get("verifyuuid")
+            if verify:
+                self._requests[rid]["verify"] = str(verify)
         elif method in ("Network.loadingFinished", "Network.loadingFailed"):
             if rid in self._requests and rid not in self._finished:
+                if method == "Network.loadingFailed" and p.get("canceled"):
+                    self._requests[rid]["canceled"] = True  # 页面自己不要这个请求了
                 self._finished.append(rid)
 
     def goto(self, url: str, timeout: float = 45, settle: float = 2.0) -> str:
@@ -232,6 +246,7 @@ class Page:
         self._loaded = False
         self._requests.clear()
         self._finished.clear()
+        self._newest.clear()
         result = self.call("Page.navigate", {"url": url}, timeout)
         if result.get("errorText"):
             raise BrowserError(f"页面打不开：{result['errorText']}")
@@ -268,16 +283,30 @@ class Page:
         js = f"(document.body ? document.body.innerText : '').slice(0, {limit})"
         return str(self.evaluate(js) or "")
 
-    def responses(self, part: str, settle: float = 0.5) -> list[dict[str, Any]]:
+    def responses(self, part: str, settle: float = 0.5, wait: float = 0.0) -> list[dict[str, Any]]:
         """页面自己发出的、地址里带part的接口请求里，已经收完的那些。每个只给一次。
 
-        每项：{"url", "status", "json"}。内容取不到或不是JSON时json为None。
+        「收完」包括没成功的：请求失败、被页面自己取消的也在里面（没收到响应头时status为0）。
+        wait：最多再等这么久，等到至少有一个收完就提前往下走（滚动后接口回得慢时用）。
+        每项：{"url", "status", "json"}，响应头要求过验证时多一个"verify"，
+        被页面自己取消的多一个"canceled"。内容取不到或不是JSON时json为None。
+        读的时候页面已经又往同一个接口（地址相同，不看参数）发了更新的请求的，多一个"superseded"：
+        页面的状态以最新那个请求为准，这一个是上一轮的。"canceled"本身分不清是页面换了查询条件
+        把它顶掉了，还是页面自己等超时了、收到出错的响应后不要了；要认前一种得看"superseded"。
         """
+        def mine(info: dict[str, Any] | None) -> bool:
+            return info is not None and part in info["url"]
+
+        deadline = time.monotonic() + wait
+        while time.monotonic() < deadline and not any(
+            mine(self._requests.get(rid)) for rid in self._finished
+        ):
+            self.wait(POLL)
         self.wait(settle)
         out = []
         for rid in list(self._finished):
             info = self._requests.get(rid)
-            if info is None or part not in info["url"]:
+            if not mine(info):
                 continue
             self._finished.remove(rid)
             del self._requests[rid]
@@ -290,23 +319,46 @@ class Page:
                 body = json.loads(raw)
             except (BrowserError, ValueError):
                 pass
-            out.append({"url": info["url"], "status": info["status"], "json": body})
+            item = {"url": info["url"], "status": info["status"], "json": body}
+            for extra in ("verify", "canceled"):
+                if info.get(extra):
+                    item[extra] = info[extra]
+            if info["sent"] < self._newest.get(info["endpoint"], 0):
+                item["superseded"] = True
+            out.append(item)
         return out
 
-    def scroll(self, selector: str = "", pixels: int = 1600) -> None:
-        """往下滚一段。selector给了就滚那个区域（它自己不能滚时找它外面第一个能滚的），否则滚整页。
+    def scroll(self, selector: str = "", pixels: int = 1600) -> bool:
+        """往下滚一段，返回页面真的动了没有。
+
+        selector给了就滚那个区域（它自己不能滚时找它外面第一个能滚的，都不能滚就滚整页）。
+        没给时滚整页；整页本身不能滚时（有的网站整页固定、内容在里面一层滚，比如小红书新版搜索页），
+        找画面里占地最大的那个能滚的区域。立刻滚到位，不用平滑动画：动画没走完就去
+        等接口，容易以为没滚出新内容。
 
         用页面脚本滚，不用模拟滚轮：实测模拟滚轮在窗口被挡住或没在前台时会一直等不到回应。
         """
         target = f"document.querySelector({json.dumps(selector)})" if selector else "null"
-        self.evaluate(
+        moved = self.evaluate(
             f"(() => {{ let e = {target}; const n = {int(pixels)};"
-            " while (e && e !== document.body && e.scrollHeight <= e.clientHeight + 1)"
-            " e = e.parentElement;"
-            " if (e && e !== document.body && e !== document.documentElement)"
-            " e.scrollBy({top: n, behavior: 'smooth'});"
-            " else window.scrollBy({top: n, behavior: 'smooth'}); return true; })()"
+            " const canScroll = x => x && x.scrollHeight > x.clientHeight + 1;"
+            " while (e && e !== document.body && !canScroll(e)) e = e.parentElement;"
+            " if (!e || e === document.body || e === document.documentElement) {"
+            "   e = null; const root = document.scrollingElement || document.documentElement;"
+            f"   if ({'false' if selector else 'true'} && !canScroll(root)) {{ let best = 0;"
+            "     for (const x of document.querySelectorAll('*')) {"
+            "       const st = getComputedStyle(x).overflowY;"
+            "       if ((st !== 'auto' && st !== 'scroll') || !canScroll(x)) continue;"
+            "       const r = x.getBoundingClientRect();"
+            "       const area = Math.max(0, Math.min(r.right, innerWidth) - Math.max(r.left, 0))"
+            "         * Math.max(0, Math.min(r.bottom, innerHeight) - Math.max(r.top, 0));"
+            "       if (area > best) { best = area; e = x; } } } }"
+            " if (e) { const b = e.scrollTop; e.scrollBy({top: n, behavior: 'instant'});"
+            "   return e.scrollTop !== b; }"
+            " const b = window.scrollY; window.scrollBy({top: n, behavior: 'instant'});"
+            " return window.scrollY !== b; })()"
         )
+        return bool(moved)
 
 
 # ---------- 启动和关闭 ----------
