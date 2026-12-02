@@ -173,7 +173,6 @@ class Page:
         self._id = 0
         self._requests: dict[str, dict[str, Any]] = {}
         self._finished: list[str] = []
-        self._seq = 0  # 留意的请求按发出的先后编号
         self._loaded = False
         self.call("Page.enable")
         self.call("Network.enable")
@@ -217,8 +216,7 @@ class Page:
         elif method == "Network.requestWillBeSent":
             request = p.get("request") or {}
             if self.track in request.get("url", "") and request.get("method") != "OPTIONS":
-                self._seq += 1
-                self._requests[rid] = {"url": request["url"], "status": 0, "seq": self._seq}
+                self._requests[rid] = {"url": request["url"], "status": 0}
         elif method == "Network.responseReceived" and rid in self._requests:
             response = p.get("response") or {}
             self._requests[rid]["status"] = response.get("status", 0)
@@ -278,22 +276,12 @@ class Page:
         js = f"(document.body ? document.body.innerText : '').slice(0, {limit})"
         return str(self.evaluate(js) or "")
 
-    def request_mark(self) -> int:
-        """记下「到现在为止发出过多少个留意的请求」。之后按responses给的seq分新旧。"""
-        while (raw := self.ws.recv(0.01)) is not None:  # 已经到了的事件先记上
-            self._on_event(json.loads(raw))
-        return self._seq
-
-    def responses(
-        self, part: str, settle: float = 0.5, wait: float = 0.0, after: int = 0
-    ) -> list[dict[str, Any]]:
+    def responses(self, part: str, settle: float = 0.5, wait: float = 0.0) -> list[dict[str, Any]]:
         """页面自己发出的、地址里带part的接口请求里，已经收完的那些。每个只给一次。
 
         「收完」包括没成功的：请求失败、被页面自己取消的也在里面（没收到响应头时status为0）。
         wait：最多再等这么久，等到至少有一个收完就提前往下走（滚动后接口回得慢时用）。
-        after：等的时候只算request_mark()之后才发出的请求；更早发出、这时才收完的也一并给出
-        （调用方按seq分开：旧请求的风控信号照样要看，数据不一定要）。
-        每项：{"url", "status", "json", "seq"}，响应头要求过验证时多一个"verify"，
+        每项：{"url", "status", "json"}，响应头要求过验证时多一个"verify"，
         被页面自己取消的多一个"canceled"。内容取不到或不是JSON时json为None。
         """
         def mine(info: dict[str, Any] | None) -> bool:
@@ -301,8 +289,7 @@ class Page:
 
         deadline = time.monotonic() + wait
         while time.monotonic() < deadline and not any(
-            mine(info := self._requests.get(rid)) and info.get("seq", 0) > after
-            for rid in self._finished
+            mine(self._requests.get(rid)) for rid in self._finished
         ):
             self.wait(POLL)
         self.wait(settle)
@@ -322,8 +309,7 @@ class Page:
                 body = json.loads(raw)
             except (BrowserError, ValueError):
                 pass
-            item = {"url": info["url"], "status": info["status"], "json": body,
-                    "seq": info.get("seq", 0)}
+            item = {"url": info["url"], "status": info["status"], "json": body}
             for extra in ("verify", "canceled"):
                 if info.get(extra):
                     item[extra] = info[extra]

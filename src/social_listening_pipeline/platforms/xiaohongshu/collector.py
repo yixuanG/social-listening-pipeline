@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import re
 import shutil
 import tempfile
 import time
@@ -44,7 +45,7 @@ NEED_LOGIN_CODES = {-101}  # 无登录信息：这一项要登录才给
 # 代码-1是笼统的失败，带着这些字时是被限了（比如「搜索次数已达今日上限」）
 # 只认明确的说法：「系统异常」「参数异常」这类笼统的失败不算，记为一般失败、下次重试
 LIMIT_WORDS = ("上限", "频繁", "限制", "验证", "账号异常", "频次异常", "环境异常", "访问异常")
-# 页面卡住、该有的数据没拿到时才拿这些词去对平台的提示（不含用户写的内容，见_PROMPT_TEXT）
+# 页面卡住、该有的数据没拿到时才拿这些词去对平台的提示（不算用户写的内容，见PageText）
 RISK_TEXT = ("请通过验证", "访问频繁", "安全验证", "滑块", "操作频繁", "安全限制", "访问频次异常",
              "请求太频繁", "今日上限", "已达上限", "达到上限", "账号异常",
              "Security Verification", "Requests too frequent")
@@ -91,40 +92,51 @@ _STATE = "(() => {{ const s = window.__INITIAL_STATE__ || {{}};" \
          " : ((v && v._value !== undefined) ? v._value : v); return {expr}; }})()"
 
 
-# 页面上平台给的提示：只取显示出来的字，跳过用户写的内容，
-# 免得把标题、评论里的「安全验证」「滑块」或者隐藏的、脚本里的字当成平台在拦人。
-# 怎么把字连成行交给浏览器自己（innerText：同一行里被标签拆开的字连着、不同块的字分行、
-# 空格照页面上的样子、display:none和visibility:hidden的不算、脚本不算）；这里只管哪些不读：
-# 用户写的内容（笔记卡片、笔记正文、评论）和全透明的。里面夹着不读的东西的容器不整个丢掉，
-# 进去一层层分着读，所以卡片外面、评论外面的平台提示照样读得到。
+# 页面上显示着的字，外加其中「不算数」的那几块各自的字，交给PageText去对词。
+# 两样都让浏览器自己读（innerText）：哪些字显示着、怎么连成行、空格怎么算，以浏览器为准，
+# 这里不自己拼。不算数的是用户写的内容（笔记卡片、笔记正文、评论）和全透明的元素；
+# 只取最外面一层（免得里外各算一遍），本身没在显示的不取（整页的字里本来就没有它）。
 _PROMPT_TEXT = r"""(() => {
   const body = document.body;
-  if (!body) return '';
+  if (!body) return {page: '', skip: []};
   const mine = '.note-item, .comment-item, #detail-desc, .note-text';
   const skip = new Set(body.querySelectorAll(mine));
   for (const el of body.querySelectorAll('*'))
     if (parseFloat(getComputedStyle(el).opacity) === 0) skip.add(el);
-  const mixed = new Set();  // 里面夹着不读的东西的元素
-  for (const el of skip)
-    for (let p = el.parentElement; p && !mixed.has(p); p = p.parentElement) mixed.add(p);
-  const read = el => {  // 这个元素（已知是显示着的、要读的）里的字
-    if (!mixed.has(el)) return el.innerText || '';
-    const seen = getComputedStyle(el).visibility === 'visible';
-    let out = '';
-    for (const n of el.childNodes) {
-      if (n.nodeType === 3 && seen) out += n.nodeValue.replace(/\s+/g, ' ');
-      if (n.nodeType !== 1) continue;
-      const display = getComputedStyle(n).display;
-      if (display === 'none') continue;
-      if (skip.has(n) || n.tagName === 'BR') out += '\n';  // 隔着一块不读的：前后不是一句话
-      else out += display.startsWith('inline') ? read(n) : '\n' + read(n) + '\n';
-    }
-    return out;
-  };
-  if (skip.has(body) || getComputedStyle(body).display === 'none') return '';
-  return read(body).replace(/[^\S\n]+/g, ' ').replace(/ ?\n[ \n]*/g, '\n')
-    .trim().slice(0, 20000);
+  const shown = el => typeof el.checkVisibility === 'function'
+    ? el.checkVisibility() : el.getClientRects().length > 0;
+  const out = [];
+  for (const el of skip) {
+    let p = el.parentElement;
+    while (p && !skip.has(p)) p = p.parentElement;
+    if (!p && shown(el) && el.innerText) out.push(el.innerText);
+  }
+  return {page: body.innerText || '', skip: out};
 })()"""
+
+
+class PageText:
+    """页面上平台自己写的字里有没有某个词。
+
+    不去拼「去掉用户内容之后的文字」，只数次数：整页显示着的字里这个词出现几次，
+    减去用户写的内容（和全透明的元素）里出现的几次，还有剩就是平台写的。
+    这样标题、评论里的「安全验证」不会被当成平台在拦人，卡片外面的「访问频繁」也漏不掉。
+    """
+
+    def __init__(self, raw: Any) -> None:
+        raw = raw if isinstance(raw, dict) else {}
+        self.page = self._tidy(raw.get("page"))
+        self.skip = [self._tidy(t) for t in raw.get("skip") or []]
+
+    @staticmethod
+    def _tidy(text: Any) -> str:
+        return re.sub(r"[^\S\n]+", " ", str(text or ""))  # 各种空格（含不换行空格）都当一个空格
+
+    def has(self, word: str) -> bool:
+        return self.page.count(word) > sum(t.count(word) for t in self.skip)
+
+    def first(self, words: tuple[str, ...]) -> str | None:
+        return next((w for w in words if self.has(w)), None)
 
 
 class CollectError(Exception):
@@ -136,54 +148,38 @@ class PageLike(Protocol):
     def url(self) -> str: ...
     def eval_json(self, expression: str) -> Any: ...
     def text(self) -> str: ...
-    def responses(
-        self, part: str, settle: float = 0.5, wait: float = 0.0, after: int = 0
-    ) -> list[dict[str, Any]]: ...
-    def request_mark(self) -> int: ...
+    def responses(self, part: str, settle: float = 0.5, wait: float = 0.0
+                  ) -> list[dict[str, Any]]: ...
     def scroll(self, selector: str = "", pixels: int = 1600) -> bool | None: ...
     def wait(self, seconds: float) -> None: ...
 
 
-def _blocked(r: dict[str, Any], logged_in: bool) -> None:
-    """一个接口回应是不是在说「被拦了」「要登录」。是就抛出；只是没成功的不管。"""
-    status, body = r.get("status"), r.get("json")
-    code = body.get("code") if isinstance(body, dict) else None
-    if status in RISK_STATUS or code in RISK_CODES:
-        raise RiskControl(f"小红书风控：接口返回{status}，代码{code}")
-    if r.get("verify"):
-        raise RiskControl(f"小红书风控：要求过验证（{str(r['verify'])[:20]}）")
-    msg = str(body.get("msg") or "") if isinstance(body, dict) else ""
-    if code == -1 and any(w in msg for w in LIMIT_WORDS):
-        raise RiskControl(f"小红书风控：{msg[:60]}")
-    if code in NEED_LOGIN_CODES and not logged_in:
-        return  # 游客看不到这一项，不是出错
-    if status == 401 or code in LOGIN_CODES or code in NEED_LOGIN_CODES:
-        raise LoginRequired(f"小红书登录已过期。{HOW_TO_LOGIN}")
-
-
-def check_blocked(responses: list[dict[str, Any]], logged_in: bool = True) -> None:
-    """只看有没有被拦、要不要登录，不管请求成没成功。
-
-    给「数据用不上、信号还得认」的回应用：切到只看视频之后，混排那边迟到的回应数据不要了，
-    请求被页面自己取消、失败了也无所谓，但它带回来的429、风控码照样说明账号被限了。
-    """
-    for r in responses:
-        _blocked(r, logged_in)
-
-
-def check_api(responses: list[dict[str, Any]], logged_in: bool = True) -> list[dict[str, Any]]:
+def check_api(responses: list[dict[str, Any]], logged_in: bool = True,
+              skip_canceled: bool = False) -> list[dict[str, Any]]:
     """页面自己发的接口请求有没有被拦、有没有失败。有就抛出，不让调用方把缺了的当成没有。
 
     返回可以放心用的那些响应。没登录时，有的接口会回「无登录信息」（实测代码-101）：
     这不是出错，只是这一项游客看不到，把它滤掉；已登录时收到它说明登录失效了。
+    skip_canceled：被页面自己取消的请求不算失败，滤掉（风控、登录信号照样先认）。
+    只在我们点了筛选之后用：页面换查询条件时会把还没回来的上一个请求取消掉。
     """
     usable = []
     for r in responses:
-        _blocked(r, logged_in)
         status, body = r.get("status"), r.get("json")
         code = body.get("code") if isinstance(body, dict) else None
-        if code in NEED_LOGIN_CODES:
-            continue  # 走到这里只能是没登录
+        if status in RISK_STATUS or code in RISK_CODES:
+            raise RiskControl(f"小红书风控：接口返回{status}，代码{code}")
+        if r.get("verify"):
+            raise RiskControl(f"小红书风控：要求过验证（{str(r['verify'])[:20]}）")
+        msg = str(body.get("msg") or "") if isinstance(body, dict) else ""
+        if code == -1 and any(w in msg for w in LIMIT_WORDS):
+            raise RiskControl(f"小红书风控：{msg[:60]}")
+        if code in NEED_LOGIN_CODES and not logged_in:
+            continue
+        if status == 401 or code in LOGIN_CODES or code in NEED_LOGIN_CODES:
+            raise LoginRequired(f"小红书登录已过期。{HOW_TO_LOGIN}")
+        if skip_canceled and r.get("canceled"):
+            continue
         if not isinstance(status, int) or status == 0 or status >= 400:
             raise CollectError(f"小红书接口请求失败（状态{status}）")
         if not isinstance(body, dict):
@@ -220,18 +216,16 @@ class XiaohongshuCollector:
         if path.startswith("/website-login"):
             raise LoginRequired(f"小红书要求登录。{HOW_TO_LOGIN}")
 
-    def _check_blocked_text(self) -> str:
+    def _check_blocked_text(self) -> PageText:
         """该有的数据没拿到时才调：看页面上是不是写着被拦了。返回页面文字供调用方接着判断。
 
         数据正常时不能查这些词：笔记正文、评论里出现「滑块」「安全验证」是常事。
         """
-        text = str(self.page.eval_json(_PROMPT_TEXT) or "")
-        for word in RISK_TEXT:
-            if word in text:
-                raise RiskControl(f"小红书风控：页面提示「{word}」")
-        for word in LOGIN_TEXT:
-            if word in text:
-                raise LoginRequired(f"小红书要求登录：页面提示「{word}」。{HOW_TO_LOGIN}")
+        text = PageText(self.page.eval_json(_PROMPT_TEXT))
+        if word := text.first(RISK_TEXT):
+            raise RiskControl(f"小红书风控：页面提示「{word}」")
+        if word := text.first(LOGIN_TEXT):
+            raise LoginRequired(f"小红书要求登录：页面提示「{word}」。{HOW_TO_LOGIN}")
         return text
 
     def _go(self, url: str) -> str:
@@ -277,7 +271,7 @@ class XiaohongshuCollector:
 
     def _scroll_for(self, part: str, selectors: tuple[str, ...], take, enough,
                     must_finish: bool, strict: bool | None = None,
-                    reply_wait: float = 0.0, after: int = 0) -> None:
+                    reply_wait: float = 0.0, skip_canceled: bool = False) -> None:
         """一边往下滚一边收页面发出的接口响应，直到平台说没有更多了，或已经够了。
 
         must_finish：平台明确说过还有更多、却连着几次滚不出新的时，算不算失败。
@@ -300,19 +294,20 @@ class XiaohongshuCollector:
             self.throttle.wait()
             moves = [self.page.scroll(selector) for selector in selectors]
             moved = None if all(m is None for m in moves) else any(bool(m) for m in moves)
-            got = self.page.responses(part, wait=reply_wait, after=after)
+            got = self.page.responses(part, wait=reply_wait)
             self.throttle.mark()
             self._check_page()
-            # after之前发出的请求（筛选前混排那边的）：数据不要，成没成功也不管，只认风控信号
-            check_blocked(got, self.logged_in)
-            got = check_api([r for r in got if r.get("seq", 0) > after], self.logged_in)
-            for r in got:
+            got = check_api(got, self.logged_in, skip_canceled)
+            done = False
+            for r in got:  # 一批里的都收下再看到没到底
                 data = r["json"].get("data") or {}
                 take(data)
                 if data.get("has_more") is False:
-                    return
-                if data.get("has_more") is True and strict is not None:
+                    done = True
+                elif data.get("has_more") is True and strict is not None:
                     must_finish = strict
+            if done:
+                return
             idle = 0 if got else idle + 1
         if must_finish:
             raise CollectError(f"滚了{MAX_SCROLLS}次还没到底，列表没有取全")
@@ -370,6 +365,8 @@ class XiaohongshuCollector:
 
         先试着点页面上的「筛选 → 笔记类型 → 视频」，这样每一页都是视频，翻得少；
         点不到（界面改了、面板没出来）就照默认的图文视频混排往下翻、把图文滤掉。
+        不去分辨哪一批结果是筛选前的、哪一批是筛选后的：都是这个词的搜索结果，全收下，
+        图文和重复的在最后滤掉。筛选只是让后面每一页里视频多一些，没生效也不会出错。
         平台说还有更多、却滚不出来时报错，不把半份结果当成全部（被限流时常常是这样）。
         """
         self._need_login("按关键词搜索")
@@ -377,17 +374,10 @@ class XiaohongshuCollector:
         cards: list[dict[str, Any]] = []
         take = lambda d: cards.extend(d.get("items") or [])  # noqa: E731
         more, told = self._search_first_screen(cards, take)
-        after = 0  # 切到只看视频之后，只要那之后发出的请求带回来的数据
+        clicked = False
         if cards and more:  # 混排第一屏就到底了的话，筛不筛都一样
-            switched, got, mark = self._only_videos()
-            if switched:
-                cards.clear()
-                more, told = self._read_search_replies(got, take)
-                after = mark
-            else:
-                # 没切过去（或切没切过去说不准）：点筛选前后混排那边回来的结果照收；
-                # 它明说了有没有更多才更新，没说就沿用之前的判断
-                more, told = self._read_search_replies(got, take, more, told)
+            clicked, got = self._only_videos()
+            more, told = self._read_search_replies(got, take, more, told)
         if not cards and more and not told:
             self._check_page()
             self._check_blocked_text()
@@ -398,7 +388,7 @@ class XiaohongshuCollector:
             self._scroll_for(
                 "/search/notes", ("",), take,
                 lambda: len(card_refs(cards)) >= limit, must_finish=told, strict=True,
-                reply_wait=SCROLL_WAIT, after=after,
+                reply_wait=SCROLL_WAIT, skip_canceled=clicked,
             )
         self._check_page()  # 双保险：前面每一步拿到结果后都已查过，这里再看一眼
         return self._remember(card_refs(cards), "pc_search")[:limit]
@@ -436,45 +426,39 @@ class XiaohongshuCollector:
                 told = more
         return more, told
 
-    def _only_videos(self) -> tuple[bool, list[dict[str, Any]], int]:
-        """点「视频」筛选。返回（切过去了没有, 结果, 点之前的请求编号）。
+    def _only_videos(self) -> tuple[bool, list[dict[str, Any]]]:
+        """点「视频」筛选。返回（点了没有, 这期间回来的搜索结果）。
 
-        切过去了：结果是筛选后平台重新给的。分辨办法是只认点之后才发出的请求；
-        之前发出、这时才回来的是混排的，数据不要，被页面取消或失败了也不管，只认风控信号。
-        没切过去：结果是这期间混排那边回来的，照旧算数（失败了就报错，不能当没发生过）；
-        只有点了之后被页面自己取消的那些不算失败。
-        等新结果回来之后才记下请求时刻，免得接下来的第一次滚动不隔开就发。
+        点了之后等一等平台按筛选重新给的结果，等到（或等够了）再往下走；
+        等到结果之后才记下请求时刻，免得接下来的第一次滚动不隔开就发。
+        点了之后，页面会把还没回来的上一个请求取消掉：这种不算失败。别的失败照样报错。
         """
         self.throttle.wait()
-        mixed: list[dict[str, Any]] = []
-        mark = 0
+        got: list[dict[str, Any]] = []
+        clicked = False
         try:
             try:
                 if self.page.eval_json(_OPEN_FILTER) != "opened":
-                    return False, mixed, mark
+                    return False, got
                 self.page.wait(1.0)
-                mixed = check_api(self.page.responses("/search/notes", settle=0), self.logged_in)
-                mark = self.page.request_mark()
+                got = check_api(self.page.responses("/search/notes", settle=0), self.logged_in)
+                clicked = True  # 点击的脚本跑到一半出错时，说不准点没点上：按点了算
                 picked = self.page.eval_json(_PICK_VIDEO)
             except BrowserError:
                 # 页面脚本跑到一半页面换了（常见的是被跳去验证页）：先看是不是验证页
                 self._check_page()
-                return False, mixed, mark
+                return clicked, got
             if picked != "clicked":
-                return False, mixed, mark
-            old: list[dict[str, Any]] = []  # 点之前发出、点之后才回来的
+                return False, got
             for _ in range(SEARCH_READY_POLLS):
                 self._check_page()
-                got = self.page.responses("/search/notes", wait=1.0, after=mark)
-                check_blocked(got, self.logged_in)
-                old += [r for r in got if r.get("seq", 0) <= mark]
-                new = check_api([r for r in got if r.get("seq", 0) > mark], self.logged_in)
+                new = check_api(self.page.responses("/search/notes", wait=1.0),
+                                self.logged_in, skip_canceled=True)
                 if new:
                     self._check_page()
-                    return True, new, mark
+                    return True, got + new
             self._check_page()  # 最后一轮没等到结果时也可能刚好跳走了
-            mixed += check_api([r for r in old if not r.get("canceled")], self.logged_in)
-            return False, mixed, mark
+            return True, got
         finally:
             self.throttle.mark()
 
@@ -514,11 +498,9 @@ class XiaohongshuCollector:
         note = (entry or {}).get("note") or {}
         if not get(note, "noteId", "note_id"):
             text = self._check_blocked_text()
-            if any(w in text for w in GONE_TEXT):
+            if text.first(GONE_TEXT):
                 raise ItemUnavailable("笔记已删除或不公开")
-            blocked = urlparse(final).path.startswith("/404") or any(
-                w in text for w in NO_ACCESS_TEXT
-            )
+            blocked = urlparse(final).path.startswith("/404") or bool(text.first(NO_ACCESS_TEXT))
             if blocked and not token:
                 raise CollectError(
                     "这个链接不带访问凭证，小红书不让打开。请在小红书里点「分享→复制链接」，"

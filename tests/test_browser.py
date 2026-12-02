@@ -211,7 +211,7 @@ def test_events_arriving_while_waiting_for_a_reply_are_kept():
     assert page.evaluate("1") == "ok"  # 这次等回应的时候，上面三条事件先到
     threading.Timer(0.3, peer.go.set).start()
     assert page.responses("/api/a", settle=0.05) == [
-        {"url": "http://x/api/a", "status": 200, "json": {"n": 1}, "seq": 1}]
+        {"url": "http://x/api/a", "status": 200, "json": {"n": 1}}]
 
 
 def test_closed_window_is_reported_plainly_not_as_a_raw_socket_error():
@@ -336,53 +336,65 @@ def test_real_browser_scrolls_the_inner_area_and_waits_for_the_slow_reply(inner_
         got = page.responses("/search/notes", settle=0, wait=3)
         assert [r["url"].rsplit("?", 1)[1] for r in got] == ["video"]
         # 页面换筛选条件时自己取消掉的旧请求：记成「被取消」，和别的失败分得开
-        mark = page.request_mark()
         page.evaluate("(() => { const c = new AbortController();"
                       " fetch('/api/search/notes?slow', {signal: c.signal}).catch(() => {});"
                       " setTimeout(() => c.abort(), 150); })()")
-        got = page.responses("/search/notes", settle=0, wait=3, after=mark)
+        got = page.responses("/search/notes", settle=0, wait=3)
         assert [(r["url"].rsplit("?", 1)[1], r["status"], r.get("canceled"), r["json"])
                 for r in got] == [("slow", 0, True, None)]
 
 
-# 页面卡住时读平台的提示。每行：页面上的一段内容 → 该判成什么（None=不是被拦）、读到的字里
-# 应该有什么、不该有什么。只在本机造的页面上试，不连小红书。
+# 页面卡住时读平台的提示。每行：页面上的一段内容 → 该判成什么（None=不是被拦）、
+# 平台写了的词、平台没写的词（用户写的、没显示出来的都算没写）。只在本机造的页面上试，不连小红书。
 CARD = '<section class="note-item">官网安全验证步骤，滑块怎么过</section>'
 PROMPTS = [
     # 同一行里被标签拆开的字连起来读；不同块里的字不能拼到一起；词之间的空格留着
     ("<p><strong>访问</strong>频繁</p>", RiskControl, "访问频繁", ""),
     ("<p>账号<strong>异常</strong>，请稍后</p>", RiskControl, "账号异常", ""),
-    ("<div><span>访问</span></div><div><span>频繁</span></div>", None, "访问\n频繁", "访问频繁"),
-    ("<p>访问<br>频繁</p>", None, "访问\n频繁", "访问频繁"),
+    ("<div><span>访问</span></div><div><span>频繁</span></div>", None, "", "访问频繁"),
+    ("<p>访问<br>频繁</p>", None, "", "访问频繁"),
     ("<span>Security</span> <span>Verification</span>", RiskControl, "Security Verification", ""),
     ("<span>Security</span>\n  <b>Verification</b>", RiskControl, "Security Verification", ""),
     ("<p>Security&nbsp;Verification</p>", RiskControl, "Security Verification", ""),
-    # 用户写的内容不读；但放着它的容器里、它外面的平台提示要读到
+    # 用户写的内容不算；但放着它的容器里、它外面的平台提示要算
     (f'<div class="feeds-container">{CARD}</div>', None, "", "安全验证"),
     (f'<div class="feeds-container">{CARD}<p>访问频繁，请稍后再试</p>{CARD}</div>',
-     RiskControl, "访问频繁，请稍后再试", "安全验证"),
+     RiskControl, "访问频繁", "安全验证"),
     (f'<div class="feeds-container"><strong>访问</strong>频繁{CARD}</div>',
      RiskControl, "访问频繁", "安全验证"),
     (f'<div class="feeds-container">{CARD}<span>Security</span> <span>Verification</span></div>',
      RiskControl, "Security Verification", "安全验证"),
+    ('<p>访问<span style="display:contents">频繁</span>'
+     '<span class="note-text">教你过安全验证</span></p>', RiskControl, "访问频繁", "安全验证"),
     (f'<div class="feeds-container"><div>访问</div>{CARD}<div>频繁</div></div>',
-     None, "访问\n频繁", "访问频繁"),
+     None, "", "访问频繁"),
     (f'<div class="feeds-container"><span>访问</span>{CARD}<span>频繁</span></div>',
-     None, "访问\n频繁", "访问频繁"),  # 中间隔着一张卡片：不是一句话
+     None, "", "访问频繁"),  # 中间隔着一张卡片：不是一句话
+    # 平台和用户写了同一个词：平台那一次要算
+    (f'<div class="feeds-container">{CARD}<p>请完成安全验证</p></div>',
+     RiskControl, "安全验证", "滑块"),
+    ('<div class="comment-item">滑块好难<span class="note-text">滑块</span></div>',
+     None, "", "滑块"),  # 用户内容里套着用户内容：只减一遍
+    ('<div class="comment-item">好难<span class="note-text">滑块</span></div><p>请拖动滑块</p>',
+     RiskControl, "滑块", ""),  # 里外各减一遍的话，平台写的这一次就被抵掉了
     ('<div class="note-scroller"><div id="detail-desc">教你过安全验证</div>'
      '<div class="comment-item">滑块好难</div><span class="note-text">访问频繁怎么办</span>'
      '<p>笔记不存在</p></div>', None, "笔记不存在", "安全验证"),
     # 平台提示用了desc这个类名也照读；「已达上限」的各种说法都算被限
-    ('<p class="desc">今日搜索次数已达上限</p>', RiskControl, "今日搜索次数已达上限", ""),
-    ('<p class="desc">搜索次数已达今日上限</p>', RiskControl, "", ""),
-    ("<p>登录后查看搜索结果</p>", LoginRequired, "", ""),
-    # 没显示出来的、脚本里的不读
+    ('<p class="desc">今日搜索次数已达上限</p>', RiskControl, "已达上限", ""),
+    ('<p class="desc">搜索次数已达今日上限</p>', RiskControl, "今日上限", ""),
+    ("<p>登录后查看搜索结果</p>", LoginRequired, "登录后查看搜索结果", ""),
+    # 没显示出来的、脚本里的不算
     ('<div style="display:none">请通过验证</div>', None, "", "请通过验证"),
     ('<div style="visibility:hidden">操作频繁</div>', None, "", "操作频繁"),
     ('<div style="opacity:0">请求太频繁</div>', None, "", "请求太频繁"),
-    ('<div style="opacity:0"><p>访问频繁</p></div>', None, "", "访问频繁"),
+    ('<div style="opacity:0"><p style="opacity:0">访问频繁</p></div>', None, "", "访问频繁"),
     ('<div><p>没有更多了<span style="opacity:0">访问频繁</span></p></div>',
      None, "没有更多了", "访问频繁"),
+    (f'<div style="content-visibility:hidden">访问频繁{CARD}</div>', None, "", "访问频繁"),
+    (f'<div style="display:none">访问频繁{CARD}</div><p>安全验证</p>',
+     RiskControl, "安全验证", "访问频繁"),  # 没显示的卡片不拿来抵平台写的那一次
+    (f'<div style="content-visibility:hidden">{CARD}</div><p>滑块</p>', RiskControl, "滑块", ""),
     (f'<div class="feeds-container">{CARD}<div style="display:none">请通过验证</div>'
      '<div style="visibility:hidden">操作频繁</div>滑<i style="display:none">x</i>块</div>',
      RiskControl, "滑块", "请通过验证"),
@@ -399,6 +411,7 @@ PROMPTS = [
 def test_real_browser_reads_the_platforms_prompts_and_not_what_users_wrote(inner_site, tmp_path):
     from social_listening_pipeline.platforms.xiaohongshu.collector import (
         _PROMPT_TEXT,
+        PageText,
         XiaohongshuCollector,
     )
     from social_listening_pipeline.throttle import Throttle
@@ -407,57 +420,24 @@ def test_real_browser_reads_the_platforms_prompts_and_not_what_users_wrote(inner
         page = b.page
         page.goto(inner_site + "/search", settle=0.3)
         c = XiaohongshuCollector(page, Throttle(0, 0, sleep=lambda s: None))
-        assert "筛选" in page.eval_json(_PROMPT_TEXT)  # 页面上本来的字也读得到
+        assert PageText(page.eval_json(_PROMPT_TEXT)).has("筛选")  # 页面上本来的字也读得到
         page.evaluate("document.querySelector('.wrapper').insertAdjacentHTML("
                       "'afterbegin', '<div id=stage></div>')")
         wrong = []
         for html, kind, has, has_not in PROMPTS:
             page.evaluate(f"document.getElementById('stage').innerHTML = {json.dumps(html)}")
-            text = page.eval_json(_PROMPT_TEXT)
+            before = page.evaluate("document.documentElement.outerHTML")
+            text = PageText(page.eval_json(_PROMPT_TEXT))
             try:
                 c._check_blocked_text()
                 got = None
             except (RiskControl, LoginRequired) as e:
                 got = type(e)
-            if got is not kind or has not in text or (has_not and has_not in text):
-                wrong.append((html, got, text))
+            if got is not kind or (has and not text.has(has)) or (has_not and text.has(has_not)):
+                wrong.append((html, got, text.page, text.skip))
+            if page.evaluate("document.documentElement.outerHTML") != before:
+                wrong.append((html, "读提示时改动了页面"))
         assert wrong == []
-
-
-def test_replies_carry_their_request_order_so_old_and_new_can_be_told_apart(
-    monkeypatch,
-):
-    peer = Peer([reply(1), reply(2)])
-    page = browser.Page(browser.WebSocket(peer.url))
-
-    def ev(method, **params):
-        page._on_event({"method": method, "params": params})
-
-    ev("Network.requestWillBeSent", requestId="r1",
-       request={"url": "http://x/api/old", "method": "GET"})
-    monkeypatch.setattr(page.ws, "recv", lambda timeout: None)
-    before = page.request_mark()
-    ev("Network.requestWillBeSent", requestId="r2",
-       request={"url": "http://x/api/new", "method": "GET"})
-    for rid in ("r2", "r1"):  # 新的先回来，旧的这时才回来
-        ev("Network.responseReceived", requestId=rid, response={"status": 200})
-        ev("Network.loadingFinished", requestId=rid)
-    bodies = {"r1": '{"n": 1}', "r2": '{"n": 2}'}
-    monkeypatch.setattr(page, "call", lambda method, params=None, timeout=30: {
-        "body": bodies[params["requestId"]]})
-    got = page.responses("/api/", settle=0, after=before)
-    # 两个都给出，按seq分得出新旧：标记之前发出、之后才回来的那个seq不大于标记
-    assert sorted((r["seq"] > before, r["json"]["n"]) for r in got) == [(False, 1), (True, 2)]
-    assert page.responses("/api/", settle=0) == []
-
-
-def test_request_mark_counts_requests_still_waiting_in_the_socket():
-    peer = Peer([reply(1), reply(2),
-                 event("Network.requestWillBeSent", requestId="r1",
-                       request={"url": "http://x/api/old", "method": "GET"})])
-    page = browser.Page(browser.WebSocket(peer.url))
-    time.sleep(0.2)  # 让这条事件先到，但还没被读
-    assert page.request_mark() == 1  # 读掉已到的事件再给编号，旧请求算在标记之前
 
 
 def scripted_page(monkeypatch, script):
@@ -488,31 +468,17 @@ def done(rid, **failed):
     return {"method": method, "params": {"requestId": rid, **failed}}
 
 
-def test_waiting_for_new_replies_is_not_cut_short_by_an_old_one(monkeypatch):
-    """等的是标记之后发出的请求。只有更早发出的收完了，要接着等，不能提前往下走。"""
-    page = scripted_page(monkeypatch, [(0.15, done("old")), (0.5, done("new"))])
-    page._on_event(sent("old"))
-    mark = page.request_mark()
-    page._on_event(sent("new"))
+def test_waiting_for_replies_ends_as_soon_as_one_arrives_or_at_the_deadline(monkeypatch):
+    page = scripted_page(monkeypatch, [(0.4, done("a"))])
+    page._on_event(sent("a"))
     t = time.monotonic()
-    got = page.responses("/api/", settle=0, wait=3, after=mark)
-    took = time.monotonic() - t
-    assert sorted(r["url"][-3:] for r in got) == ["new", "old"]  # 旧的也给出，由调用方按seq分
-    assert 0.45 <= took < 2  # 等到了新的才走（旧的0.15秒就回来了）；新的一到就走，不等满
-
-
-def test_waiting_gives_up_at_the_deadline_when_only_old_replies_came(monkeypatch):
-    page = scripted_page(monkeypatch, [(0.05, done("old"))])
-    page._on_event(sent("old"))
-    mark = page.request_mark()
+    got = page.responses("/api/", settle=0, wait=3)
+    assert len(got) == 1 and 0.35 <= time.monotonic() - t < 2  # 一回来就走，不等满
+    page = scripted_page(monkeypatch, [(0.1, done("a"))])
+    page._on_event(sent("a"))
     t = time.monotonic()
-    got = page.responses("/api/", settle=0, wait=0.6, after=mark)
-    assert [r["seq"] <= mark for r in got] == [True] and time.monotonic() - t >= 0.6
-    # 不给after时，任何一个收完都算等到了
-    page = scripted_page(monkeypatch, [(0.05, done("old"))])
-    page._on_event(sent("old"))
-    t = time.monotonic()
-    assert len(page.responses("/api/", settle=0, wait=3)) == 1 and time.monotonic() - t < 2
+    assert page.responses("/api/none", settle=0, wait=0.6) == []  # 别的接口收完了不算
+    assert time.monotonic() - t >= 0.6
 
 
 def test_request_the_page_canceled_is_told_apart_from_one_that_failed(monkeypatch):
