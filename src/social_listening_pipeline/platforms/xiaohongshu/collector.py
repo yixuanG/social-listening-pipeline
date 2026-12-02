@@ -51,7 +51,7 @@ GONE_TEXT = ("笔记不存在", "已被删除", "已删除", "内容不存在", 
 NO_ACCESS_TEXT = ("暂时无法浏览",)
 MAX_SCROLLS = 300
 IDLE_SCROLLS = 3
-SCROLL_WAIT = 3.0  # 滚动后最多等多久接口回来（一回来就往下走）
+SCROLL_WAIT = 3.0  # 搜索、博主列表滚动后最多等多久接口回来（一回来就往下走）；评论区不等
 SEARCH_READY_POLLS = 8  # 搜索页打开后，最多看几轮（每轮最多等1.5秒）首屏结果到没到
 
 # 搜索页「筛选 → 笔记类型 → 视频」。按看得见的文字找，不按位置找（界面改版时位置先变）。
@@ -89,6 +89,18 @@ _STATE = "(() => {{ const s = window.__INITIAL_STATE__ || {{}};" \
          " : ((v && v._value !== undefined) ? v._value : v); return {expr}; }})()"
 
 
+# 页面上「提示」部分的文字：去掉笔记卡片、笔记正文、评论这些用户写的内容再看，
+# 免得把标题里的「安全验证」「滑块」当成平台在拦人
+_PROMPT_TEXT = """(() => {
+  if (!document.body) return '';
+  const b = document.body.cloneNode(true);
+  b.querySelectorAll('.feeds-container, .note-item, section.note-item, .note-content,'
+    + ' .comments-container, .comment-item, .note-scroller, #detail-desc')
+    .forEach(e => e.remove());
+  return (b.innerText || b.textContent || '').slice(0, 3000);
+})()"""
+
+
 class CollectError(Exception):
     """没法归类的失败。记为failed，下次运行会重试。"""
 
@@ -99,8 +111,9 @@ class PageLike(Protocol):
     def eval_json(self, expression: str) -> Any: ...
     def text(self) -> str: ...
     def responses(
-        self, part: str, settle: float = 0.5, wait: float = 0.0
+        self, part: str, settle: float = 0.5, wait: float = 0.0, after: int = 0
     ) -> list[dict[str, Any]]: ...
+    def request_mark(self) -> int: ...
     def scroll(self, selector: str = "", pixels: int = 1600) -> bool | None: ...
     def wait(self, seconds: float) -> None: ...
 
@@ -167,7 +180,7 @@ class XiaohongshuCollector:
 
         数据正常时不能查这些词：笔记正文、评论里出现「滑块」「安全验证」是常事。
         """
-        text = self.page.text()
+        text = str(self.page.eval_json(_PROMPT_TEXT) or "")
         for word in RISK_TEXT:
             if word in text:
                 raise RiskControl(f"小红书风控：页面提示「{word}」")
@@ -218,7 +231,8 @@ class XiaohongshuCollector:
         return url
 
     def _scroll_for(self, part: str, selectors: tuple[str, ...], take, enough,
-                    must_finish: bool, strict: bool | None = None) -> None:
+                    must_finish: bool, strict: bool | None = None,
+                    reply_wait: float = 0.0) -> None:
         """一边往下滚一边收页面发出的接口响应，直到平台说没有更多了，或已经够了。
 
         must_finish：平台明确说过还有更多、却连着几次滚不出新的时，算不算失败。
@@ -241,7 +255,7 @@ class XiaohongshuCollector:
             self.throttle.wait()
             moves = [self.page.scroll(selector) for selector in selectors]
             moved = None if all(m is None for m in moves) else any(bool(m) for m in moves)
-            got = self.page.responses(part, wait=SCROLL_WAIT)
+            got = self.page.responses(part, wait=reply_wait)
             self.throttle.mark()
             self._check_page()
             got = check_api(got, self.logged_in)
@@ -284,7 +298,8 @@ class XiaohongshuCollector:
         if more:
             self._scroll_for("/user_posted", ("",),
                              lambda d: cards.extend(d.get("notes") or []),
-                             lambda: False, must_finish=told, strict=True)
+                             lambda: False, must_finish=told, strict=True,
+                             reply_wait=SCROLL_WAIT)
         return self._remember(card_refs(cards), "pc_user")
 
     def _take_first(self, part: str, take) -> tuple[bool, bool]:
@@ -316,15 +331,17 @@ class XiaohongshuCollector:
         take = lambda d: cards.extend(d.get("items") or [])  # noqa: E731
         more, told = self._search_first_screen(cards, take)
         if cards and more:  # 混排第一屏就到底了的话，筛不筛都一样
-            clicked, switched = self._only_videos()
+            leftover, switched = self._only_videos()
             if switched is not None:
                 cards.clear()
                 more, told = self._read_search_replies(switched, take)
-            elif clicked:
-                # 点上了但没等到新结果：页面现在是混排还是只看视频说不准。已有的卡片照用
-                # （反正只留视频），但首屏的「还有更多」不再作数，往下滚时平台再说了才算
-                told = False
-        if not cards and more:
+            else:
+                # 没切过去（或切没切过去说不准）：点筛选前混排那边迟到的结果照收，
+                # 翻页状态照旧，平台说过还有更多就还作数
+                m, t = self._read_search_replies(leftover, take)
+                if leftover:
+                    more, told = m, t
+        if not cards and more and not told:
             self._check_page()
             self._check_blocked_text()
             raise CollectError(
@@ -334,6 +351,7 @@ class XiaohongshuCollector:
             self._scroll_for(
                 "/search/notes", ("",), take,
                 lambda: len(card_refs(cards)) >= limit, must_finish=told, strict=True,
+                reply_wait=SCROLL_WAIT,
             )
         return self._remember(card_refs(cards), "pc_search")[:limit]
 
@@ -347,6 +365,8 @@ class XiaohongshuCollector:
             self._check_page()  # 验证页常常在打开后几秒才跳过去
             got = check_api(self.page.responses("/search/notes", wait=1.0), self.logged_in)
             if got:
+                self.throttle.mark()  # 首屏结果晚到：下一个动作从这时起隔开
+                self._check_page()  # 结果到了的同时也可能跳走了
                 return self._read_search_replies(got, take)
             if cards:
                 return True, False
@@ -364,30 +384,38 @@ class XiaohongshuCollector:
                 told = more
         return more, told
 
-    def _only_videos(self) -> tuple[bool, list[dict[str, Any]] | None]:
-        """点「视频」筛选。返回（点上了没有, 平台按筛选重新给的那批接口响应或None）。
+    def _only_videos(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]] | None]:
+        """点「视频」筛选。返回（点之前混排那边迟到的结果, 筛选后平台重新给的结果或None）。
 
+        只认点筛选之后才发出的请求：之前发出、这时才回来的是混排的，不能当成筛选结果。
         等新结果回来之后才记下请求时刻，免得接下来的第一次滚动不隔开就发。
         """
         self.throttle.wait()
+        leftover: list[dict[str, Any]] = []
         try:
             try:
                 if self.page.eval_json(_OPEN_FILTER) != "opened":
-                    return False, None
+                    return leftover, None
                 self.page.wait(1.0)
+                leftover = check_api(self.page.responses("/search/notes", settle=0),
+                                     self.logged_in)
+                before = self.page.request_mark()
                 picked = self.page.eval_json(_PICK_VIDEO)
             except BrowserError:
                 # 页面脚本跑到一半页面换了（常见的是被跳去验证页）：先看是不是验证页
                 self._check_page()
-                return False, None
+                return leftover, None
             if picked != "clicked":
-                return False, None
+                return leftover, None
             for _ in range(SEARCH_READY_POLLS):
                 self._check_page()
-                got = check_api(self.page.responses("/search/notes", wait=1.0), self.logged_in)
+                got = check_api(
+                    self.page.responses("/search/notes", wait=1.0, after=before), self.logged_in
+                )
                 if got:
-                    return True, got
-            return True, None
+                    self._check_page()
+                    return leftover, got
+            return leftover, None
         finally:
             self.throttle.mark()
 

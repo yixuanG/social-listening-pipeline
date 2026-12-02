@@ -333,4 +333,36 @@ def test_real_browser_scrolls_the_inner_area_and_waits_for_the_slow_reply(inner_
         assert page.eval_json(_PICK_VIDEO) == "clicked"
         got = page.responses("/search/notes", settle=0, wait=3)
         assert [r["url"].rsplit("?", 1)[1] for r in got] == ["video"]
+        # 页面卡住时只看平台的提示：笔记卡片里用户写的字不算
+        from social_listening_pipeline.platforms.xiaohongshu.collector import _PROMPT_TEXT
+        page.evaluate("document.querySelector('.wrapper').insertAdjacentHTML('afterbegin',"
+                      " '<section class=\"note-item\">官网安全验证步骤</section>')")
+        assert "安全验证" in page.text()
+        prompt = page.eval_json(_PROMPT_TEXT)
+        assert "安全验证" not in prompt and "筛选" in prompt
 
+
+def test_only_requests_sent_after_the_mark_are_given_and_earlier_ones_wait_their_turn(
+    monkeypatch,
+):
+    peer = Peer([reply(1), reply(2)])
+    page = browser.Page(browser.WebSocket(peer.url))
+
+    def ev(method, **params):
+        page._on_event({"method": method, "params": params})
+
+    ev("Network.requestWillBeSent", requestId="r1",
+       request={"url": "http://x/api/old", "method": "GET"})
+    monkeypatch.setattr(page.ws, "recv", lambda timeout: None)
+    before = page.request_mark()
+    ev("Network.requestWillBeSent", requestId="r2",
+       request={"url": "http://x/api/new", "method": "GET"})
+    for rid in ("r2", "r1"):  # 新的先回来，旧的这时才回来
+        ev("Network.responseReceived", requestId=rid, response={"status": 200})
+        ev("Network.loadingFinished", requestId=rid)
+    bodies = {"r1": '{"n": 1}', "r2": '{"n": 2}'}
+    monkeypatch.setattr(page, "call", lambda method, params=None, timeout=30: {
+        "body": bodies[params["requestId"]]})
+    got = page.responses("/api/", settle=0, after=before)
+    assert [r["json"] for r in got] == [{"n": 2}]  # 标记之前发出、之后才回来的不算
+    assert [r["json"] for r in page.responses("/api/", settle=0)] == [{"n": 1}]  # 留给以后

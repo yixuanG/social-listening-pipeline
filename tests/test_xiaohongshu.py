@@ -139,6 +139,8 @@ class FakePage:
         self.now: dict = {}
         self._queue: list[dict] = []
         self.actions: list[str] = []
+        self.seq = 0
+        self.marked = 0
 
     def goto(self, url):
         self.opened.append(url)
@@ -151,7 +153,8 @@ class FakePage:
         if home and not self.now["state"] and not self.now.get("bare"):
             self.now["api"] = [{"url": "x/api/sns/web/v2/user/me", "status": 200,
                                 "json": {"data": {"guest": self.guest}}}]
-        self._queue = list(self.now["api"])
+        self._queue = []
+        self._enqueue(self.now["api"])
         return self.now["url"]
 
     def url(self):
@@ -180,13 +183,26 @@ class FakePage:
             f = self.now.get("filter")
             if isinstance(f, str):
                 return f
-            self._queue = [r for r in self._queue if "/search/notes" not in r["url"]] + list(f)
+            # late：点之前就发出、点之后才回来的混排结果；之后才是按筛选重新给的
+            self._queue += [dict(r, _seq=self.marked) for r in self.now.get("late", [])]
+            self._enqueue(f)
             return "clicked"
+        if "cloneNode" in expression:  # 页面上「提示」部分的文字
+            return self.now["text"]
         raise AssertionError(expression)
 
-    def responses(self, part, settle=0.5, wait=0.0):
-        got = [r for r in self._queue if part in r["url"]]
-        self._queue = [r for r in self._queue if part not in r["url"]]
+    def _enqueue(self, items):
+        for r in items:
+            self.seq += 1
+            self._queue.append(dict(r, _seq=self.seq))
+
+    def request_mark(self):
+        self.marked = self.seq
+        return self.seq
+
+    def responses(self, part, settle=0.5, wait=0.0, after=0):
+        got = [r for r in self._queue if part in r["url"] and r.get("_seq", 0) > after]
+        self._queue = [r for r in self._queue if r not in got]
         return got
 
     def wait(self, seconds):
@@ -196,7 +212,7 @@ class FakePage:
         self.scrolls.append(selector)
         # 一轮里两种版式的评论区各滚一下，只有头一个真的能滚出东西
         if selector != ".comments-container" and self.now["on_scroll"]:
-            self._queue += self.now["on_scroll"].pop(0)
+            self._enqueue(self.now["on_scroll"].pop(0))
         return self.now.get("moves", True)
 
 
@@ -843,13 +859,111 @@ def test_inner_note_type_decides_even_if_the_card_has_its_own_type():
     assert card_refs([card]) == [("a" * 24, "")]
 
 
-def test_filter_clicked_but_no_new_results_keeps_what_it_has_without_erroring():
+def test_filter_clicked_but_no_new_results_still_honours_more_is_coming():
+    """点上了却没等到新结果：平台说过的「还有更多」照样作数，滚不出来就报错，不悄悄少给。"""
     c, page = make()
     page.sites["/search_result"] = {
         "api": [api("/v1/search/notes", {"items": search_cards(["a" * 24]), "has_more": True})],
-        "filter": [],  # 点上了，但平台没按筛选重新给结果
+        "filter": [],
     }
-    assert len(c.refs_for_topic("贵州考公", 20)) == 1  # 首屏的「还有更多」不再作数
+    with pytest.raises(CollectError):
+        c.refs_for_topic("贵州考公", 20)
+    page.sites["/search_result"]["on_scroll"] = [[api("/v1/search/notes", {
+        "items": search_cards(["b" * 24]), "has_more": False})]]
+    assert len(c.refs_for_topic("贵州考公", 20)) == 2
+
+
+def test_late_mixed_reply_arriving_after_the_click_is_not_taken_as_the_filtered_one():
+    c, page = make()
+    page.sites["/search_result"] = {
+        "state": {"search": [{"id": "a" * 24, "xsecToken": "T", "modelType": "note",
+                              "noteCard": {"type": "video"}}]},
+        "late": [api("/v1/search/notes", {"items": [], "has_more": False})],  # 混排迟到的
+        "filter": [],
+    }
+    refs = c.refs_for_topic("贵州考公", 20)
+    assert [r.rsplit("/", 1)[1] for r in refs] == ["a" * 24]  # 已有的那条没被它清掉
+
+
+def test_first_reply_with_no_items_but_more_coming_scrolls_on():
+    c, page = make()
+    page.sites["/search_result"] = {
+        "api": [api("/v1/search/notes", {"items": [], "has_more": True})],
+        "on_scroll": [[api("/v1/search/notes", {"items": search_cards(["a" * 24]),
+                                                "has_more": False})]],
+    }
+    assert len(c.refs_for_topic("贵州考公", 20)) == 1 and len(page.scrolls) == 1
+
+
+def test_verification_jump_arriving_together_with_results_is_caught():
+    c, page = make()
+    page.sites["/search_result"] = {"api": [api("/v1/search/notes", {
+        "items": search_cards(["a" * 24]), "has_more": False})]}
+    real = page.responses
+
+    def with_jump(part, settle=0.5, wait=0.0, after=0):
+        got = real(part, settle, wait, after)
+        if got and part == "/search/notes":
+            page.now["url"] = "https://www.xiaohongshu.com/website-login/captcha?x=1"
+        return got
+
+    page.responses = with_jump
+    with pytest.raises(RiskControl):
+        c.refs_for_topic("贵州考公", 20)
+
+
+def test_late_first_screen_restarts_the_gap_before_the_filter_click():
+    from social_listening_pipeline.throttle import Throttle as RealThrottle
+
+    page = FakePage()
+    now, slept = [0.0], []
+
+    def sleep(s):
+        slept.append(s)
+        now[0] += s
+
+    c = XiaohongshuCollector(page, RealThrottle(2, 2, sleep=sleep, clock=lambda: now[0]))
+    page.sites["/search_result"] = {
+        "api": [api("/v1/search/notes", {"items": search_cards(["a" * 24]), "has_more": True})],
+        "filter": "no-panel",
+        "on_scroll": [[api("/v1/search/notes", {"items": search_cards(["b" * 24]),
+                                                "has_more": False})]],
+    }
+    real = page.responses
+
+    def slow_first(part, settle=0.5, wait=0.0, after=0):
+        got = real(part, settle, wait, after)
+        if got and part == "/search/notes":
+            now[0] += 1.4  # 首屏结果在打开页面后1.4秒才回来
+        return got
+
+    page.responses = slow_first
+    slept.clear()
+    c.refs_for_topic("贵州考公", 20)
+    assert slept and slept[1] == pytest.approx(2)  # 点筛选前从结果回来时算起，等满2秒
+
+
+def test_note_titles_that_happen_to_mention_verification_are_not_risk_control():
+    """页面卡住时看的是平台的提示，不是用户写的标题（取文字时去掉了笔记卡片）。"""
+    from social_listening_pipeline.platforms.xiaohongshu import collector as mod
+
+    assert ".note-item" in mod._PROMPT_TEXT and ".comments-container" in mod._PROMPT_TEXT
+
+
+def test_comment_scrolling_does_not_wait_longer_than_before():
+    c, page = make()
+    waits = []
+    real = page.responses
+
+    def noting(part, settle=0.5, wait=0.0, after=0):
+        waits.append((part, wait))
+        return real(part, settle, wait, after)
+
+    page.responses = noting
+    page.sites[f"/explore/{VID}"] = note_site(api=[api("/v2/comment/page", {
+        "comments": [], "has_more": True})])
+    c.comments(c.fetch(f"https://www.xiaohongshu.com/explore/{VID}").video, 50)
+    assert all(w == 0.0 for p, w in waits if "comment" in p)
 
 
 def test_filter_that_leaves_no_videos_is_an_empty_result():
@@ -891,8 +1005,8 @@ def test_request_time_is_recorded_only_after_the_filtered_results_arrive():
     }
     real = page.responses
 
-    def noting(part, settle=0.5, wait=0.0):
-        got = real(part)
+    def noting(part, settle=0.5, wait=0.0, after=0):
+        got = real(part, settle, wait, after)
         if got and "pick-video" in order:
             order.append("filtered results")
         return got
@@ -939,6 +1053,26 @@ def test_verification_page_reached_during_the_last_wait_is_still_caught():
         return real(part)
 
     page.responses = late
+    with pytest.raises(RiskControl):
+        c.refs_for_topic("贵州考公", 20)
+
+
+def test_verification_jump_arriving_together_with_filtered_results_is_caught():
+    c, page = make()
+    page.sites["/search_result"] = {
+        "api": [api("/v1/search/notes", {"items": search_cards(["a" * 24]), "has_more": True})],
+        "filter": [api("/v1/search/notes", {"items": search_cards(["b" * 24]),
+                                            "has_more": False})],
+    }
+    real = page.responses
+
+    def with_jump(part, settle=0.5, wait=0.0, after=0):
+        got = real(part, settle, wait, after)
+        if got and after:  # 筛选后的结果到了，同时页面跳去了验证页
+            page.now["url"] = "https://www.xiaohongshu.com/website-login/captcha?x=1"
+        return got
+
+    page.responses = with_jump
     with pytest.raises(RiskControl):
         c.refs_for_topic("贵州考公", 20)
 
