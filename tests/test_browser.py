@@ -336,10 +336,16 @@ def test_real_browser_scrolls_the_inner_area_and_waits_for_the_slow_reply(inner_
         # 页面卡住时只看平台的提示：笔记卡片里用户写的字不算
         from social_listening_pipeline.platforms.xiaohongshu.collector import _PROMPT_TEXT
         page.evaluate("document.querySelector('.wrapper').insertAdjacentHTML('afterbegin',"
-                      " '<section class=\"note-item\">官网安全验证步骤</section>')")
+                      " '<div class=\"feeds-container\"><section class=\"note-item\">"
+                      "官网安全验证步骤</section><p>访问频繁，请稍后再试</p></div>"
+                      "<div class=\"note-scroller\"><p>笔记不存在</p></div>"
+                      "<div style=\"display:none\">请通过验证</div>"
+                      "<script type=\"application/json\">{\"msg\": \"今日上限\"}</script>')")
         assert "安全验证" in page.text()
         prompt = page.eval_json(_PROMPT_TEXT)
-        assert "安全验证" not in prompt and "筛选" in prompt
+        assert "安全验证" not in prompt  # 笔记卡片里用户写的
+        assert "请通过验证" not in prompt and "今日上限" not in prompt  # 隐藏的、脚本里的
+        assert "访问频繁" in prompt and "笔记不存在" in prompt and "筛选" in prompt  # 真的提示
 
 
 def test_only_requests_sent_after_the_mark_are_given_and_earlier_ones_wait_their_turn(
@@ -366,3 +372,13 @@ def test_only_requests_sent_after_the_mark_are_given_and_earlier_ones_wait_their
     got = page.responses("/api/", settle=0, after=before)
     assert [r["json"] for r in got] == [{"n": 2}]  # 标记之前发出、之后才回来的不算
     assert [r["json"] for r in page.responses("/api/", settle=0)] == [{"n": 1}]  # 留给以后
+
+
+def test_request_mark_counts_requests_still_waiting_in_the_socket():
+    peer = Peer([reply(1), reply(2),
+                 event("Network.requestWillBeSent", requestId="r1",
+                       request={"url": "http://x/api/old", "method": "GET"})])
+    page = browser.Page(browser.WebSocket(peer.url))
+    time.sleep(0.2)  # 让这条事件先到，但还没被读
+    assert page.request_mark() == 1  # 读掉已到的事件再给编号，旧请求算在标记之前
+

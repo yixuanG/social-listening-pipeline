@@ -177,6 +177,7 @@ class FakePage:
         # 一个接口响应列表=点上了，平台按筛选重新给的结果
         if "no-filter" in expression:
             self.actions.append("open-filter")
+            self._enqueue(self.now.get("pending", []))  # 打开面板时混排那边刚回来的
             return "no-filter" if self.now.get("filter") is None else "opened"
         if "no-panel" in expression:
             self.actions.append("pick-video")
@@ -187,7 +188,7 @@ class FakePage:
             self._queue += [dict(r, _seq=self.marked) for r in self.now.get("late", [])]
             self._enqueue(f)
             return "clicked"
-        if "cloneNode" in expression:  # 页面上「提示」部分的文字
+        if "createTreeWalker" in expression:  # 页面上平台给的提示
             return self.now["text"]
         raise AssertionError(expression)
 
@@ -943,13 +944,6 @@ def test_late_first_screen_restarts_the_gap_before_the_filter_click():
     assert slept and slept[1] == pytest.approx(2)  # 点筛选前从结果回来时算起，等满2秒
 
 
-def test_note_titles_that_happen_to_mention_verification_are_not_risk_control():
-    """页面卡住时看的是平台的提示，不是用户写的标题（取文字时去掉了笔记卡片）。"""
-    from social_listening_pipeline.platforms.xiaohongshu import collector as mod
-
-    assert ".note-item" in mod._PROMPT_TEXT and ".comments-container" in mod._PROMPT_TEXT
-
-
 def test_comment_scrolling_does_not_wait_longer_than_before():
     c, page = make()
     waits = []
@@ -1075,4 +1069,51 @@ def test_verification_jump_arriving_together_with_filtered_results_is_caught():
     page.responses = with_jump
     with pytest.raises(RiskControl):
         c.refs_for_topic("贵州考公", 20)
+
+
+def test_late_mixed_reply_during_scrolling_after_the_filter_is_ignored():
+    c, page = make()
+    page.sites["/search_result"] = {
+        "api": [api("/v1/search/notes", {"items": search_cards(["a" * 24]), "has_more": True})],
+        "late": [api("/v1/search/notes", {"items": [], "has_more": False})],
+        "filter": [api("/v1/search/notes", {"items": search_cards(["b" * 24]),
+                                            "has_more": True})],
+        "on_scroll": [[api("/v1/search/notes", {"items": search_cards(["c" * 24]),
+                                                "has_more": False})]],
+    }
+    refs = c.refs_for_topic("贵州考公", 5)
+    assert [r.rsplit("/", 1)[1] for r in refs] == ["b" * 24, "c" * 24]
+
+
+def test_late_mixed_reply_without_has_more_keeps_the_promise_of_more():
+    c, page = make()
+    page.sites["/search_result"] = {
+        "api": [api("/v1/search/notes", {"items": search_cards(["a" * 24]), "has_more": True})],
+        "pending": [api("/v1/search/notes", {"items": search_cards(["b" * 24])})],  # 没写has_more
+        "filter": [],
+    }
+    with pytest.raises(CollectError):  # 平台说过还有更多，滚不出来就不能当成全部
+        c.refs_for_topic("贵州考公", 20)
+
+
+def test_jump_during_the_last_filter_wait_with_no_reply_is_caught():
+    from social_listening_pipeline.platforms.xiaohongshu import collector as mod
+
+    c, page = make()
+    page.sites["/search_result"] = {
+        "api": [api("/v1/search/notes", {"items": search_cards(["a" * 24]), "has_more": True})],
+        "filter": [],
+    }
+    real, waits = page.responses, []
+
+    def late(part, settle=0.5, wait=0.0, after=0):
+        if after:
+            waits.append(1)
+            if len(waits) == mod.SEARCH_READY_POLLS:
+                page.now["url"] = "https://www.xiaohongshu.com/website-login/captcha?x=1"
+        return real(part, settle, wait, after)
+
+    page.responses = late
+    with pytest.raises(RiskControl):
+        c.refs_for_topic("贵州考公", 1)
 

@@ -89,15 +89,26 @@ _STATE = "(() => {{ const s = window.__INITIAL_STATE__ || {{}};" \
          " : ((v && v._value !== undefined) ? v._value : v); return {expr}; }})()"
 
 
-# 页面上「提示」部分的文字：去掉笔记卡片、笔记正文、评论这些用户写的内容再看，
-# 免得把标题里的「安全验证」「滑块」当成平台在拦人
+# 页面上平台给的提示：只取显示出来的字，跳过用户写的内容，
+# 免得把标题、评论里的「安全验证」「滑块」或者隐藏的、脚本里的字当成平台在拦人
 _PROMPT_TEXT = """(() => {
   if (!document.body) return '';
-  const b = document.body.cloneNode(true);
-  b.querySelectorAll('.feeds-container, .note-item, section.note-item, .note-content,'
-    + ' .comments-container, .comment-item, .note-scroller, #detail-desc')
-    .forEach(e => e.remove());
-  return (b.innerText || b.textContent || '').slice(0, 3000);
+  // 只看真的显示出来的字；跳过脚本、隐藏的元素，以及笔记卡片、笔记正文、评论这些用户写的内容
+  const mine = '.note-item, .comment-item, #detail-desc, .note-text, .desc';
+  const shown = el => typeof el.checkVisibility === 'function' ? el.checkVisibility()
+    : el.getClientRects().length > 0;
+  const out = [];
+  let len = 0;
+  const walk = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  for (let n = walk.nextNode(); n && len < 3000; n = walk.nextNode()) {
+    const el = n.parentElement;
+    const t = (n.nodeValue || '').trim();
+    if (!t || !el || el.closest('script, style, noscript, template') || el.closest(mine)) continue;
+    if (!shown(el)) continue;
+    out.push(t);
+    len += t.length;
+  }
+  return out.join('\\n');
 })()"""
 
 
@@ -232,7 +243,7 @@ class XiaohongshuCollector:
 
     def _scroll_for(self, part: str, selectors: tuple[str, ...], take, enough,
                     must_finish: bool, strict: bool | None = None,
-                    reply_wait: float = 0.0) -> None:
+                    reply_wait: float = 0.0, after: int = 0) -> None:
         """一边往下滚一边收页面发出的接口响应，直到平台说没有更多了，或已经够了。
 
         must_finish：平台明确说过还有更多、却连着几次滚不出新的时，算不算失败。
@@ -255,7 +266,7 @@ class XiaohongshuCollector:
             self.throttle.wait()
             moves = [self.page.scroll(selector) for selector in selectors]
             moved = None if all(m is None for m in moves) else any(bool(m) for m in moves)
-            got = self.page.responses(part, wait=reply_wait)
+            got = self.page.responses(part, wait=reply_wait, after=after)
             self.throttle.mark()
             self._check_page()
             got = check_api(got, self.logged_in)
@@ -330,17 +341,17 @@ class XiaohongshuCollector:
         cards: list[dict[str, Any]] = []
         take = lambda d: cards.extend(d.get("items") or [])  # noqa: E731
         more, told = self._search_first_screen(cards, take)
+        after = 0  # 切到只看视频之后，只认那之后发出的请求，混排那边迟到的一律不要
         if cards and more:  # 混排第一屏就到底了的话，筛不筛都一样
-            leftover, switched = self._only_videos()
+            leftover, switched, mark = self._only_videos()
             if switched is not None:
                 cards.clear()
                 more, told = self._read_search_replies(switched, take)
+                after = mark
             else:
-                # 没切过去（或切没切过去说不准）：点筛选前混排那边迟到的结果照收，
-                # 翻页状态照旧，平台说过还有更多就还作数
-                m, t = self._read_search_replies(leftover, take)
-                if leftover:
-                    more, told = m, t
+                # 没切过去（或切没切过去说不准）：点筛选前混排那边迟到的结果照收；
+                # 它明说了有没有更多才更新，没说就沿用之前的判断
+                more, told = self._read_search_replies(leftover, take, more, told)
         if not cards and more and not told:
             self._check_page()
             self._check_blocked_text()
@@ -351,8 +362,9 @@ class XiaohongshuCollector:
             self._scroll_for(
                 "/search/notes", ("",), take,
                 lambda: len(card_refs(cards)) >= limit, must_finish=told, strict=True,
-                reply_wait=SCROLL_WAIT,
+                reply_wait=SCROLL_WAIT, after=after,
             )
+        self._check_page()  # 交出结果前再看一眼：最后那一下可能刚好跳去了验证页
         return self._remember(card_refs(cards), "pc_search")[:limit]
 
     def _search_first_screen(self, cards: list, take) -> tuple[bool, bool]:
@@ -373,8 +385,12 @@ class XiaohongshuCollector:
         return True, False
 
     @staticmethod
-    def _read_search_replies(got: list[dict[str, Any]], take) -> tuple[bool, bool]:
-        more, told = True, False
+    def _read_search_replies(got: list[dict[str, Any]], take, more: bool = True,
+                             told: bool = False) -> tuple[bool, bool]:
+        """把一批搜索接口响应里的卡片收下，返回更新后的（可能还有更多，平台明确说了还有更多）。
+
+        响应里没写has_more的，不改传进来的判断。
+        """
         for r in got:
             data = r["json"].get("data") or {}
             take(data)
@@ -384,18 +400,20 @@ class XiaohongshuCollector:
                 told = more
         return more, told
 
-    def _only_videos(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]] | None]:
-        """点「视频」筛选。返回（点之前混排那边迟到的结果, 筛选后平台重新给的结果或None）。
+    def _only_videos(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]] | None, int]:
+        """点「视频」筛选。返回（点之前混排那边迟到的结果, 筛选后平台重新给的结果或None,
+        点之前的请求编号）。
 
         只认点筛选之后才发出的请求：之前发出、这时才回来的是混排的，不能当成筛选结果。
         等新结果回来之后才记下请求时刻，免得接下来的第一次滚动不隔开就发。
         """
         self.throttle.wait()
         leftover: list[dict[str, Any]] = []
+        before = 0
         try:
             try:
                 if self.page.eval_json(_OPEN_FILTER) != "opened":
-                    return leftover, None
+                    return leftover, None, before
                 self.page.wait(1.0)
                 leftover = check_api(self.page.responses("/search/notes", settle=0),
                                      self.logged_in)
@@ -404,9 +422,9 @@ class XiaohongshuCollector:
             except BrowserError:
                 # 页面脚本跑到一半页面换了（常见的是被跳去验证页）：先看是不是验证页
                 self._check_page()
-                return leftover, None
+                return leftover, None, before
             if picked != "clicked":
-                return leftover, None
+                return leftover, None, before
             for _ in range(SEARCH_READY_POLLS):
                 self._check_page()
                 got = check_api(
@@ -414,8 +432,9 @@ class XiaohongshuCollector:
                 )
                 if got:
                     self._check_page()
-                    return leftover, got
-            return leftover, None
+                    return leftover, got, before
+            self._check_page()  # 最后一轮没等到结果时也可能刚好跳走了
+            return leftover, None, before
         finally:
             self.throttle.mark()
 
