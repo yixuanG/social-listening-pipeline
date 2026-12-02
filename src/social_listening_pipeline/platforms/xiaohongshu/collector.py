@@ -93,22 +93,24 @@ _STATE = "(() => {{ const s = window.__INITIAL_STATE__ || {{}};" \
 # 免得把标题、评论里的「安全验证」「滑块」或者隐藏的、脚本里的字当成平台在拦人
 _PROMPT_TEXT = """(() => {
   if (!document.body) return '';
-  // 只看真的显示出来的字；跳过脚本、隐藏的元素，以及笔记卡片、笔记正文、评论这些用户写的内容
-  const mine = '.note-item, .comment-item, #detail-desc, .note-text, .desc';
-  const shown = el => typeof el.checkVisibility === 'function' ? el.checkVisibility()
+  // 只看真的显示出来的字（display、visibility、透明度都算）；跳过脚本，
+  // 以及笔记卡片、笔记正文、评论这些用户写的内容。同一行里被标签拆开的字连起来读
+  const mine = '.note-item, .comment-item, #detail-desc, .note-text';
+  const shown = el => typeof el.checkVisibility === 'function'
+    ? el.checkVisibility({checkOpacity: true, checkVisibilityCSS: true,
+                          opacityProperty: true, visibilityProperty: true})
     : el.getClientRects().length > 0;
-  const out = [];
-  let len = 0;
+  let out = '';
   const walk = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-  for (let n = walk.nextNode(); n && len < 3000; n = walk.nextNode()) {
+  for (let n = walk.nextNode(); n && out.length < 3000; n = walk.nextNode()) {
     const el = n.parentElement;
-    const t = (n.nodeValue || '').trim();
-    if (!t || !el || el.closest('script, style, noscript, template') || el.closest(mine)) continue;
-    if (!shown(el)) continue;
-    out.push(t);
-    len += t.length;
+    const t = (n.nodeValue || '').replace(/\\s+/g, ' ');
+    if (!t.trim() || !el || el.closest('script, style, noscript, template')) continue;
+    if (el.closest(mine) || !shown(el)) continue;
+    const inline = getComputedStyle(el).display.startsWith('inline');
+    out += (inline ? '' : '\\n') + t;
   }
-  return out.join('\\n');
+  return out;
 })()"""
 
 
@@ -269,7 +271,8 @@ class XiaohongshuCollector:
             got = self.page.responses(part, wait=reply_wait, after=after)
             self.throttle.mark()
             self._check_page()
-            got = check_api(got, self.logged_in)
+            # 旧请求（after之前发出的，比如筛选前混排那边的）：风控照样要认，数据不要
+            got = [r for r in check_api(got, self.logged_in) if r.get("seq", 0) > after]
             for r in got:
                 data = r["json"].get("data") or {}
                 take(data)
@@ -364,7 +367,7 @@ class XiaohongshuCollector:
                 lambda: len(card_refs(cards)) >= limit, must_finish=told, strict=True,
                 reply_wait=SCROLL_WAIT, after=after,
             )
-        self._check_page()  # 交出结果前再看一眼：最后那一下可能刚好跳去了验证页
+        self._check_page()  # 双保险：前面每一步拿到结果后都已查过，这里再看一眼
         return self._remember(card_refs(cards), "pc_search")[:limit]
 
     def _search_first_screen(self, cards: list, take) -> tuple[bool, bool]:
@@ -430,6 +433,8 @@ class XiaohongshuCollector:
                 got = check_api(
                     self.page.responses("/search/notes", wait=1.0, after=before), self.logged_in
                 )
+                leftover += [r for r in got if r.get("seq", 0) <= before]  # 点之前发出的，算混排
+                got = [r for r in got if r.get("seq", 0) > before]
                 if got:
                     self._check_page()
                     return leftover, got, before

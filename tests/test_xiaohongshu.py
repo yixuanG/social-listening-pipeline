@@ -202,9 +202,10 @@ class FakePage:
         return self.seq
 
     def responses(self, part, settle=0.5, wait=0.0, after=0):
-        got = [r for r in self._queue if part in r["url"] and r.get("_seq", 0) > after]
+        got = [r for r in self._queue if part in r["url"]]
         self._queue = [r for r in self._queue if r not in got]
-        return got
+        return [{**{k: v for k, v in r.items() if k != "_seq"}, "seq": r.get("_seq", 0)}
+                for r in got]
 
     def wait(self, seconds):
         self.actions.append(f"wait {seconds}")
@@ -212,6 +213,9 @@ class FakePage:
     def scroll(self, selector="", pixels=1600):
         self.scrolls.append(selector)
         # 一轮里两种版式的评论区各滚一下，只有头一个真的能滚出东西
+        if selector != ".comments-container" and self.now.get("late_on_scroll"):
+            # 点筛选前发出、滚动时才回来的旧请求
+            self._queue += [dict(r, _seq=self.marked) for r in self.now.pop("late_on_scroll")]
         if selector != ".comments-container" and self.now["on_scroll"]:
             self._enqueue(self.now["on_scroll"].pop(0))
         return self.now.get("moves", True)
@@ -1096,14 +1100,9 @@ def test_late_mixed_reply_without_has_more_keeps_the_promise_of_more():
         c.refs_for_topic("贵州考公", 20)
 
 
-def test_jump_during_the_last_filter_wait_with_no_reply_is_caught():
+def _jump_on_last_filter_wait(page):
     from social_listening_pipeline.platforms.xiaohongshu import collector as mod
 
-    c, page = make()
-    page.sites["/search_result"] = {
-        "api": [api("/v1/search/notes", {"items": search_cards(["a" * 24]), "has_more": True})],
-        "filter": [],
-    }
     real, waits = page.responses, []
 
     def late(part, settle=0.5, wait=0.0, after=0):
@@ -1114,6 +1113,47 @@ def test_jump_during_the_last_filter_wait_with_no_reply_is_caught():
         return real(part, settle, wait, after)
 
     page.responses = late
+
+
+def test_jump_during_the_last_filter_wait_is_caught_by_the_filter_step():
+    """筛选这一步自己就要发现：不靠后面的步骤兜底。"""
+    c, page = make()
+    page.sites["/search_result"] = {
+        "api": [api("/v1/search/notes", {"items": search_cards(["a" * 24]), "has_more": True})],
+        "filter": [],
+    }
+    _jump_on_last_filter_wait(page)
     with pytest.raises(RiskControl):
-        c.refs_for_topic("贵州考公", 1)
+        c._need_login("x")
+        c._go(f"{c.origin}/search_result?keyword=x")
+        c._only_videos()
+
+
+def test_late_risk_reply_from_before_the_filter_still_stops_everything():
+    """筛选后只要新请求的数据，但旧请求带回来的风控照样要认。"""
+    c, page = make()
+    page.sites["/search_result"] = {
+        "api": [api("/v1/search/notes", {"items": search_cards(["a" * 24]), "has_more": True})],
+        "late": [api("/v1/search/notes", None, status=429)],
+        "filter": [api("/v1/search/notes", {"items": search_cards(["b" * 24]),
+                                            "has_more": True})],
+        "on_scroll": [[api("/v1/search/notes", {"items": search_cards(["c" * 24]),
+                                                "has_more": False})]],
+    }
+    with pytest.raises(RiskControl):
+        c.refs_for_topic("贵州考公", 5)
+
+
+def test_late_risk_reply_arriving_while_scrolling_after_the_filter_stops_everything():
+    c, page = make()
+    page.sites["/search_result"] = {
+        "api": [api("/v1/search/notes", {"items": search_cards(["a" * 24]), "has_more": True})],
+        "filter": [api("/v1/search/notes", {"items": search_cards(["b" * 24]),
+                                            "has_more": True})],
+        "late_on_scroll": [api("/v1/search/notes", None, status=429)],
+        "on_scroll": [[api("/v1/search/notes", {"items": search_cards(["c" * 24]),
+                                                "has_more": False})]],
+    }
+    with pytest.raises(RiskControl):
+        c.refs_for_topic("贵州考公", 5)
 

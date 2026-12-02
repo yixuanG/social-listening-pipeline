@@ -277,7 +277,7 @@ class Page:
         return str(self.evaluate(js) or "")
 
     def request_mark(self) -> int:
-        """记下「到现在为止发出过多少个留意的请求」。之后用responses(after=…)只取这之后发出的。"""
+        """记下「到现在为止发出过多少个留意的请求」。之后按responses给的seq分新旧。"""
         while (raw := self.ws.recv(0.01)) is not None:  # 已经到了的事件先记上
             self._on_event(json.loads(raw))
         return self._seq
@@ -288,23 +288,25 @@ class Page:
         """页面自己发出的、地址里带part的接口请求里，已经收完的那些。每个只给一次。
 
         wait：最多再等这么久，等到至少有一个收完就提前往下走（滚动后接口回得慢时用）。
-        after：只要request_mark()之后才发出的请求；更早发出、这时才收完的留给以后再取。
-        每项：{"url", "status", "json"}，响应头要求过验证时多一个"verify"。
+        after：等的时候只算request_mark()之后才发出的请求；更早发出、这时才收完的也一并给出
+        （调用方按seq分开：旧请求的风控信号照样要看，数据不一定要）。
+        每项：{"url", "status", "json", "seq"}，响应头要求过验证时多一个"verify"。
         内容取不到或不是JSON时json为None。
         """
-        def wanted(info: dict[str, Any] | None) -> bool:
-            return info is not None and part in info["url"] and info.get("seq", 0) > after
+        def mine(info: dict[str, Any] | None) -> bool:
+            return info is not None and part in info["url"]
 
         deadline = time.monotonic() + wait
         while time.monotonic() < deadline and not any(
-            wanted(self._requests.get(rid)) for rid in self._finished
+            mine(info := self._requests.get(rid)) and info.get("seq", 0) > after
+            for rid in self._finished
         ):
             self.wait(POLL)
         self.wait(settle)
         out = []
         for rid in list(self._finished):
             info = self._requests.get(rid)
-            if not wanted(info):
+            if not mine(info):
                 continue
             self._finished.remove(rid)
             del self._requests[rid]
@@ -317,7 +319,8 @@ class Page:
                 body = json.loads(raw)
             except (BrowserError, ValueError):
                 pass
-            item = {"url": info["url"], "status": info["status"], "json": body}
+            item = {"url": info["url"], "status": info["status"], "json": body,
+                    "seq": info.get("seq", 0)}
             if info.get("verify"):
                 item["verify"] = info["verify"]
             out.append(item)

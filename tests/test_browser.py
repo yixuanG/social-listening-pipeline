@@ -211,7 +211,7 @@ def test_events_arriving_while_waiting_for_a_reply_are_kept():
     assert page.evaluate("1") == "ok"  # 这次等回应的时候，上面三条事件先到
     threading.Timer(0.3, peer.go.set).start()
     assert page.responses("/api/a", settle=0.05) == [
-        {"url": "http://x/api/a", "status": 200, "json": {"n": 1}}]
+        {"url": "http://x/api/a", "status": 200, "json": {"n": 1}, "seq": 1}]
 
 
 def test_closed_window_is_reported_plainly_not_as_a_raw_socket_error():
@@ -340,15 +340,22 @@ def test_real_browser_scrolls_the_inner_area_and_waits_for_the_slow_reply(inner_
                       "官网安全验证步骤</section><p>访问频繁，请稍后再试</p></div>"
                       "<div class=\"note-scroller\"><p>笔记不存在</p></div>"
                       "<div style=\"display:none\">请通过验证</div>"
+                      "<div style=\"visibility:hidden\">操作频繁</div>"
+                      "<div style=\"opacity:0\">请求太频繁</div>"
+                      "<p class=\"desc\">今日搜索次数已达上限</p>"
+                      "<p>账号<strong>异常</strong>，请稍后</p>"
                       "<script type=\"application/json\">{\"msg\": \"今日上限\"}</script>')")
         assert "安全验证" in page.text()
         prompt = page.eval_json(_PROMPT_TEXT)
         assert "安全验证" not in prompt  # 笔记卡片里用户写的
         assert "请通过验证" not in prompt and "今日上限" not in prompt  # 隐藏的、脚本里的
+        assert "操作频繁" not in prompt and "请求太频繁" not in prompt  # 看不见、全透明的
+        assert "已达上限" in prompt  # 平台提示用了desc这个类名也照读
+        assert "账号异常" in prompt  # 被标签拆开的字连起来读
         assert "访问频繁" in prompt and "笔记不存在" in prompt and "筛选" in prompt  # 真的提示
 
 
-def test_only_requests_sent_after_the_mark_are_given_and_earlier_ones_wait_their_turn(
+def test_replies_carry_their_request_order_so_old_and_new_can_be_told_apart(
     monkeypatch,
 ):
     peer = Peer([reply(1), reply(2)])
@@ -370,8 +377,9 @@ def test_only_requests_sent_after_the_mark_are_given_and_earlier_ones_wait_their
     monkeypatch.setattr(page, "call", lambda method, params=None, timeout=30: {
         "body": bodies[params["requestId"]]})
     got = page.responses("/api/", settle=0, after=before)
-    assert [r["json"] for r in got] == [{"n": 2}]  # 标记之前发出、之后才回来的不算
-    assert [r["json"] for r in page.responses("/api/", settle=0)] == [{"n": 1}]  # 留给以后
+    # 两个都给出，按seq分得出新旧：标记之前发出、之后才回来的那个seq不大于标记
+    assert sorted((r["seq"] > before, r["json"]["n"]) for r in got) == [(False, 1), (True, 2)]
+    assert page.responses("/api/", settle=0) == []
 
 
 def test_request_mark_counts_requests_still_waiting_in_the_socket():
