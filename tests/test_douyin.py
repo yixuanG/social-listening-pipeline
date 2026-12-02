@@ -630,9 +630,39 @@ def test_verification_and_body_codes_are_recognised(log, kind, word):
     assert "eyJ" not in str(e)  # 不把原始的base64值带进报错
 
 
-def test_header_status_code_zero_is_not_trouble():
-    assert trouble_in(PAGE_OK, True) is None
-    assert trouble_in("{'search_nil_info': {'search_nil_type': 'empty_session'}}", True) is None
+@pytest.mark.parametrize("log", [
+    PAGE_OK,
+    "Response Headers: {'status_code': '8', 'x-tt-logid': '1'}",  # 响应头里的值带引号，不算
+    "Response Headers: {'status_code': '10000'}",
+    "数据解析失败 {'status_code': 80}",  # 80不是8
+    "数据解析失败 {'aweme_status_code': 8, 'status_code_str': '2154'}",
+    "Response Headers: {'x-vc-bdturing-parameters': ''}",  # 头在但没有值
+    "{'search_nil_info': {'search_nil_type': 'empty_session'}}",
+])
+def test_lookalikes_are_not_trouble(log):
+    assert trouble_in(log, True) is None
+
+
+@pytest.mark.parametrize("log, word", [
+    ("Response Headers: {'bdturing-verify': '{\"type\":\"verify\"}'}", "验证码"),  # 值里有双引号
+    ("Response Headers: {'bdturing-verify': '\"quoted\"'}", "验证码"),  # 值以双引号开头
+    ("Response Headers: {'x-vc-bdturing-parameters': '"
+     + base64.urlsafe_b64encode(json.dumps({"subtype": "slide", "d": "??>>"}).encode()).decode()
+     + "'}", "slide"),  # URL-safe的base64
+    ("Response Code: 403\nSignature Not Found", "403"),
+    ("数据解析失败 Sign Invalid", "Sign Invalid"),
+    ("数据解析失败 Sign Expired", "Sign Expired"),
+])
+def test_other_verification_shapes_and_signature_rejections(log, word):
+    e = trouble_in(log, True)
+    assert isinstance(e, RiskControl) and word in str(e)
+
+
+def test_listing_cut_short_by_a_network_error_says_interrupted_not_blocked(tool, tmp_path):
+    first_page = [{"aweme_info": aweme("1" * 19)}]
+    tool.routes["/douyin/search/video"] = [(first_page, OK, PAGE_OK + "[ERROR]: 请求超时\n")]
+    with pytest.raises(CollectError, match="中途中断"):
+        make(tool, tmp_path).refs_for_topic("贵州考公", 30)
 
 
 def test_search_stopped_half_way_by_verification_is_not_taken_as_the_whole(tool, tmp_path):

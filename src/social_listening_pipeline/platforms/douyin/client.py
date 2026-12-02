@@ -59,7 +59,8 @@ _VERIFY_HEADERS = {
     "x-tt-verify-passport-decision": "要求账号安全验证",
 }
 _VERIFY_HEADER = re.compile(
-    r"""['"](""" + "|".join(map(re.escape, _VERIFY_HEADERS)) + r""")['"]\s*:\s*['"]([^'"]+)['"]""",
+    r"""['"](""" + "|".join(map(re.escape, _VERIFY_HEADERS))
+    + r""")['"]\s*:\s*(?:'([^']+)'|"([^"]+)")""",
     re.IGNORECASE,
 )
 NETWORK_WORDS = ("请求超时", "网络异常")
@@ -90,8 +91,8 @@ def _verify_reason(log: str) -> str | None:
         return None
     what = _VERIFY_HEADERS[m.group(1).lower()]
     try:
-        value = m.group(2)
-        info = json.loads(base64.b64decode(value + "=" * (-len(value) % 4)))
+        value = (m.group(2) or m.group(3)).replace("+", "-").replace("/", "_")
+        info = json.loads(base64.urlsafe_b64decode(value + "=" * (-len(value) % 4)))
         kind = info.get("subtype") or info.get("type") if isinstance(info, dict) else None
     except (ValueError, TypeError):
         kind = None
@@ -314,8 +315,9 @@ class Client:
                                     or what in ("account", "search")):
             if isinstance(data, list) and data and what in ("account", "search"):
                 # 翻页中途被拦：前几页拿到的也不用，说清楚，免得以为只采到这么多
+                how = "中断" if isinstance(trouble, CollectError) else "被拦"
                 raise type(trouble)(
-                    f"{trouble}（翻页中途被拦，已放弃前面拿到的{len(data)}条不完整结果）")
+                    f"{trouble}（翻页中途{how}，已放弃前面拿到的{len(data)}条不完整结果）")
             raise trouble
         if data:
             return data, log
