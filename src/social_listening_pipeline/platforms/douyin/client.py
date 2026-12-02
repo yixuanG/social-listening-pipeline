@@ -38,17 +38,39 @@ GUEST_BODY = (
 
 RISK_HTTP = {"401", "403", "405", "412", "429", "444"}
 RISK_WORDS = ("verify_center", "captcha", "slide_verify", "ArgusSecurityPlugin", "Uifid Not Found",
-              "'status_code': 10000", "'status_code': 2154", "'status_code': 2156",
-              '"status_code": 10000', '"status_code": 2154', '"status_code": 2156')
-LOGIN_WORDS = ("未登录", "'status_code': 2483", '"status_code": 2483',
-               "'status_code': 8,", '"status_code": 8,')
+              "Signature Not Found", "Sign Invalid", "Sign Expired")
+LOGIN_WORDS = ("未登录",)
+# 正文里的status_code（只有「数据解析失败」时TikTokDownloader才把正文记进日志）。
+# 响应头里也有一个status_code，但值带引号（'0'），这里只认不带引号的整数。
+_STATUS_CODE = re.compile(r"""['"]status_code['"]\s*:\s*(\d+)""")
+LOGIN_CODES = {"8", "2483"}
+RISK_CODES = {"10000", "10001", "2154", "2156"}
+# 搜索被拦时正文里的search_nil_info（同样只在正文进日志时看得到）
+_SEARCH_NIL_RISK = re.compile(
+    r"""['"]search_nil_(?:type|item)['"]\s*:\s*['"](?:verify_check|hit_shark)['"]""")
+
+# 要求过人机验证时抖音照样回200和一个合法的空结果，信号只在响应头里。TikTokDownloader
+# 不记响应正文、但完整记录响应头（2026-12-02实测：搜索翻到第2页时回563字节，
+# 响应头多了x-vc-bdturing-parameters，base64解出来是{"type":"verify","subtype":
+# "semantic_reasoning",...}）。做法参照cv-cat/DouYin_Spider的check_risk_response。
+_VERIFY_HEADERS = {
+    "x-vc-bdturing-parameters": "要求过验证码",
+    "bdturing-verify": "要求过验证码",
+    "x-tt-verify-passport-decision": "要求账号安全验证",
+}
+_VERIFY_HEADER = re.compile(
+    r"""['"](""" + "|".join(map(re.escape, _VERIFY_HEADERS))
+    + r""")['"]\s*:\s*(?:'([^']+)'|"([^"]+)")""",
+    re.IGNORECASE,
+)
 NETWORK_WORDS = ("请求超时", "网络异常")
 BAD_JSON = "不是有效的 JSON"
 NO_COMMENTS = "无评论"
 SMALL_REPLY_BYTES = 500
 DOWNLOAD_SECONDS = 900
 
-_ABORT_HEADER = re.compile(r"x-whale-throughput-abort-data'\s*:\s*'([A-Za-z0-9+/=_-]+)'")
+_ABORT_HEADER = re.compile(
+    r"""x-whale-throughput-abort-data['"]\s*:\s*['"]([A-Za-z0-9+/=_-]+)['"]""", re.IGNORECASE)
 # 两种写法都要认：取数据的接口先记「Response Code: 403」；展开短链那条路遇到非2xx时
 # 不记这一行，只记「响应码异常：HTTP Error 403: ...」
 _HTTP_CODE = re.compile(r"(?:Response Code:|HTTP Error)\s*(\d{3})")
@@ -60,6 +82,21 @@ HOW_TO_LOGIN = "请按docs/抖音.md把小号的登录信息填进TikTokDownload
 
 class CollectError(Exception):
     """没法归类的失败。记为failed，下次运行会重试。"""
+
+
+def _verify_reason(log: str) -> str | None:
+    """响应头里有没有「要过验证」的信号。有的话返回一句给人看的说明（不带原始值）。"""
+    m = _VERIFY_HEADER.search(log)
+    if not m:
+        return None
+    what = _VERIFY_HEADERS[m.group(1).lower()]
+    try:
+        value = (m.group(2) or m.group(3)).replace("+", "-").replace("/", "_")
+        info = json.loads(base64.urlsafe_b64decode(value + "=" * (-len(value) % 4)))
+        kind = info.get("subtype") or info.get("type") if isinstance(info, dict) else None
+    except (ValueError, TypeError):
+        kind = None
+    return f"{what}（{kind}）" if kind else what
 
 
 def _forced_login(log: str) -> bool:
@@ -78,13 +115,24 @@ def trouble_in(log: str, logged_in: bool) -> Exception | None:
 
     先判登录，再判风控：没登录时抖音回的也是一个空响应，和被拦截长得一样，只有响应头不同。
     """
-    if _forced_login(log) or any(w in log for w in LOGIN_WORDS):
+    body_codes = set(_STATUS_CODE.findall(log))
+    if _forced_login(log) or any(w in log for w in LOGIN_WORDS) or body_codes & LOGIN_CODES:
         if logged_in:
             return LoginRequired(f"抖音提示要登录：登录信息可能已失效。{HOW_TO_LOGIN}")
         return LoginRequired(f"抖音要求登录才能取这项内容。{HOW_TO_LOGIN}")
+    verify = _verify_reason(log)
+    if verify:
+        return RiskControl(
+            f"抖音风控：{verify}。请按docs/抖音.md在登录用的浏览器窗口里过一次验证，"
+            "更新登录信息后再跑"
+        )
     codes = set(_HTTP_CODE.findall(log))
     if codes & RISK_HTTP:
         return RiskControl(f"抖音风控：HTTP {'、'.join(sorted(codes & RISK_HTTP))}")
+    if body_codes & RISK_CODES:
+        return RiskControl(f"抖音风控：status_code {'、'.join(sorted(body_codes & RISK_CODES))}")
+    if _SEARCH_NIL_RISK.search(log):
+        return RiskControl("抖音风控：搜索结果被拦（search_nil_info）")
     for word in RISK_WORDS:
         if word in log:
             return RiskControl(f"抖音风控：{word}")
@@ -265,6 +313,11 @@ class Client:
         trouble = trouble_in(log, self.logged_in)
         if trouble is not None and (data is None or not isinstance(trouble, CollectError)
                                     or what in ("account", "search")):
+            if isinstance(data, list) and data and what in ("account", "search"):
+                # 翻页中途被拦：前几页拿到的也不用，说清楚，免得以为只采到这么多
+                how = "中断" if isinstance(trouble, CollectError) else "被拦"
+                raise type(trouble)(
+                    f"{trouble}（翻页中途{how}，已放弃前面拿到的{len(data)}条不完整结果）")
             raise trouble
         if data:
             return data, log
