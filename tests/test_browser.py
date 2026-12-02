@@ -13,7 +13,7 @@ import time
 import pytest
 
 from social_listening_pipeline import browser
-from social_listening_pipeline.errors import ToolMissing
+from social_listening_pipeline.errors import LoginRequired, RiskControl, ToolMissing
 
 
 def frame(payload: bytes, opcode=0x1, fin=True) -> bytes:
@@ -300,6 +300,8 @@ def inner_site():
             pass
 
         def do_GET(self):
+            if "slow" in self.path:
+                time.sleep(1)  # 慢到来得及被页面取消
             body = b'{"ok": 1}' if self.path.startswith("/api/") else INNER_PAGE.encode()
             self.send_response(200)
             if not self.path.startswith("/api/"):
@@ -333,26 +335,93 @@ def test_real_browser_scrolls_the_inner_area_and_waits_for_the_slow_reply(inner_
         assert page.eval_json(_PICK_VIDEO) == "clicked"
         got = page.responses("/search/notes", settle=0, wait=3)
         assert [r["url"].rsplit("?", 1)[1] for r in got] == ["video"]
-        # 页面卡住时只看平台的提示：笔记卡片里用户写的字不算
-        from social_listening_pipeline.platforms.xiaohongshu.collector import _PROMPT_TEXT
-        page.evaluate("document.querySelector('.wrapper').insertAdjacentHTML('afterbegin',"
-                      " '<div class=\"feeds-container\"><section class=\"note-item\">"
-                      "官网安全验证步骤</section><p>访问频繁，请稍后再试</p></div>"
-                      "<div class=\"note-scroller\"><p>笔记不存在</p></div>"
-                      "<div style=\"display:none\">请通过验证</div>"
-                      "<div style=\"visibility:hidden\">操作频繁</div>"
-                      "<div style=\"opacity:0\">请求太频繁</div>"
-                      "<p class=\"desc\">今日搜索次数已达上限</p>"
-                      "<p>账号<strong>异常</strong>，请稍后</p>"
-                      "<script type=\"application/json\">{\"msg\": \"今日上限\"}</script>')")
-        assert "安全验证" in page.text()
-        prompt = page.eval_json(_PROMPT_TEXT)
-        assert "安全验证" not in prompt  # 笔记卡片里用户写的
-        assert "请通过验证" not in prompt and "今日上限" not in prompt  # 隐藏的、脚本里的
-        assert "操作频繁" not in prompt and "请求太频繁" not in prompt  # 看不见、全透明的
-        assert "已达上限" in prompt  # 平台提示用了desc这个类名也照读
-        assert "账号异常" in prompt  # 被标签拆开的字连起来读
-        assert "访问频繁" in prompt and "笔记不存在" in prompt and "筛选" in prompt  # 真的提示
+        # 页面换筛选条件时自己取消掉的旧请求：记成「被取消」，和别的失败分得开
+        mark = page.request_mark()
+        page.evaluate("(() => { const c = new AbortController();"
+                      " fetch('/api/search/notes?slow', {signal: c.signal}).catch(() => {});"
+                      " setTimeout(() => c.abort(), 150); })()")
+        got = page.responses("/search/notes", settle=0, wait=3, after=mark)
+        assert [(r["url"].rsplit("?", 1)[1], r["status"], r.get("canceled"), r["json"])
+                for r in got] == [("slow", 0, True, None)]
+
+
+# 页面卡住时读平台的提示。每行：页面上的一段内容 → 该判成什么（None=不是被拦）、读到的字里
+# 应该有什么、不该有什么。只在本机造的页面上试，不连小红书。
+CARD = '<section class="note-item">官网安全验证步骤，滑块怎么过</section>'
+PROMPTS = [
+    # 同一行里被标签拆开的字连起来读；不同块里的字不能拼到一起；词之间的空格留着
+    ("<p><strong>访问</strong>频繁</p>", RiskControl, "访问频繁", ""),
+    ("<p>账号<strong>异常</strong>，请稍后</p>", RiskControl, "账号异常", ""),
+    ("<div><span>访问</span></div><div><span>频繁</span></div>", None, "访问\n频繁", "访问频繁"),
+    ("<p>访问<br>频繁</p>", None, "访问\n频繁", "访问频繁"),
+    ("<span>Security</span> <span>Verification</span>", RiskControl, "Security Verification", ""),
+    ("<span>Security</span>\n  <b>Verification</b>", RiskControl, "Security Verification", ""),
+    ("<p>Security&nbsp;Verification</p>", RiskControl, "Security Verification", ""),
+    # 用户写的内容不读；但放着它的容器里、它外面的平台提示要读到
+    (f'<div class="feeds-container">{CARD}</div>', None, "", "安全验证"),
+    (f'<div class="feeds-container">{CARD}<p>访问频繁，请稍后再试</p>{CARD}</div>',
+     RiskControl, "访问频繁，请稍后再试", "安全验证"),
+    (f'<div class="feeds-container"><strong>访问</strong>频繁{CARD}</div>',
+     RiskControl, "访问频繁", "安全验证"),
+    (f'<div class="feeds-container">{CARD}<span>Security</span> <span>Verification</span></div>',
+     RiskControl, "Security Verification", "安全验证"),
+    (f'<div class="feeds-container"><div>访问</div>{CARD}<div>频繁</div></div>',
+     None, "访问\n频繁", "访问频繁"),
+    (f'<div class="feeds-container"><span>访问</span>{CARD}<span>频繁</span></div>',
+     None, "访问\n频繁", "访问频繁"),  # 中间隔着一张卡片：不是一句话
+    ('<div class="note-scroller"><div id="detail-desc">教你过安全验证</div>'
+     '<div class="comment-item">滑块好难</div><span class="note-text">访问频繁怎么办</span>'
+     '<p>笔记不存在</p></div>', None, "笔记不存在", "安全验证"),
+    # 平台提示用了desc这个类名也照读；「已达上限」的各种说法都算被限
+    ('<p class="desc">今日搜索次数已达上限</p>', RiskControl, "今日搜索次数已达上限", ""),
+    ('<p class="desc">搜索次数已达今日上限</p>', RiskControl, "", ""),
+    ("<p>登录后查看搜索结果</p>", LoginRequired, "", ""),
+    # 没显示出来的、脚本里的不读
+    ('<div style="display:none">请通过验证</div>', None, "", "请通过验证"),
+    ('<div style="visibility:hidden">操作频繁</div>', None, "", "操作频繁"),
+    ('<div style="opacity:0">请求太频繁</div>', None, "", "请求太频繁"),
+    ('<div style="opacity:0"><p>访问频繁</p></div>', None, "", "访问频繁"),
+    ('<div><p>没有更多了<span style="opacity:0">访问频繁</span></p></div>',
+     None, "没有更多了", "访问频繁"),
+    (f'<div class="feeds-container">{CARD}<div style="display:none">请通过验证</div>'
+     '<div style="visibility:hidden">操作频繁</div>滑<i style="display:none">x</i>块</div>',
+     RiskControl, "滑块", "请通过验证"),
+    (f'<div class="feeds-container" style="visibility:hidden">访问频繁{CARD}'
+     '<p style="visibility:visible">笔记不存在</p></div>', None, "笔记不存在", "访问频繁"),
+    ('<script type="application/json">{"msg": "今日上限"}</script><style>.x{content:"滑块"}'
+     "</style>", None, "", "今日上限"),
+    (f'<div class="feeds-container">{CARD}<script type="application/json">{{"msg": "今日上限"}}'
+     "</script></div>", None, "", "今日上限"),
+]
+
+
+@pytest.mark.skipif(_binary() is None, reason="没有可用的浏览器，或在自动检查环境里")
+def test_real_browser_reads_the_platforms_prompts_and_not_what_users_wrote(inner_site, tmp_path):
+    from social_listening_pipeline.platforms.xiaohongshu.collector import (
+        _PROMPT_TEXT,
+        XiaohongshuCollector,
+    )
+    from social_listening_pipeline.throttle import Throttle
+
+    with browser.launch(_binary(), tmp_path / "profile", headless=True) as b:
+        page = b.page
+        page.goto(inner_site + "/search", settle=0.3)
+        c = XiaohongshuCollector(page, Throttle(0, 0, sleep=lambda s: None))
+        assert "筛选" in page.eval_json(_PROMPT_TEXT)  # 页面上本来的字也读得到
+        page.evaluate("document.querySelector('.wrapper').insertAdjacentHTML("
+                      "'afterbegin', '<div id=stage></div>')")
+        wrong = []
+        for html, kind, has, has_not in PROMPTS:
+            page.evaluate(f"document.getElementById('stage').innerHTML = {json.dumps(html)}")
+            text = page.eval_json(_PROMPT_TEXT)
+            try:
+                c._check_blocked_text()
+                got = None
+            except (RiskControl, LoginRequired) as e:
+                got = type(e)
+            if got is not kind or has not in text or (has_not and has_not in text):
+                wrong.append((html, got, text))
+        assert wrong == []
 
 
 def test_replies_carry_their_request_order_so_old_and_new_can_be_told_apart(
@@ -390,3 +459,68 @@ def test_request_mark_counts_requests_still_waiting_in_the_socket():
     time.sleep(0.2)  # 让这条事件先到，但还没被读
     assert page.request_mark() == 1  # 读掉已到的事件再给编号，旧请求算在标记之前
 
+
+def scripted_page(monkeypatch, script):
+    """一个不连浏览器的页面：等的时候时间照常走，script里写好第几秒到哪条事件。"""
+    peer = Peer([reply(1), reply(2)])
+    page = browser.Page(browser.WebSocket(peer.url))
+    start = time.monotonic()
+    todo = sorted(script, key=lambda x: x[0])
+
+    def recv(timeout):
+        if todo and time.monotonic() - start >= todo[0][0]:
+            return json.dumps(todo.pop(0)[1])
+        time.sleep(min(timeout, 0.02))
+        return None
+
+    monkeypatch.setattr(page.ws, "recv", recv)
+    monkeypatch.setattr(page, "call", lambda method, params=None, timeout=30: {"body": "{}"})
+    return page
+
+
+def sent(rid):
+    return {"method": "Network.requestWillBeSent", "params": {
+        "requestId": rid, "request": {"url": f"http://x/api/{rid}", "method": "GET"}}}
+
+
+def done(rid, **failed):
+    method = "Network.loadingFailed" if failed else "Network.loadingFinished"
+    return {"method": method, "params": {"requestId": rid, **failed}}
+
+
+def test_waiting_for_new_replies_is_not_cut_short_by_an_old_one(monkeypatch):
+    """等的是标记之后发出的请求。只有更早发出的收完了，要接着等，不能提前往下走。"""
+    page = scripted_page(monkeypatch, [(0.15, done("old")), (0.5, done("new"))])
+    page._on_event(sent("old"))
+    mark = page.request_mark()
+    page._on_event(sent("new"))
+    t = time.monotonic()
+    got = page.responses("/api/", settle=0, wait=3, after=mark)
+    took = time.monotonic() - t
+    assert sorted(r["url"][-3:] for r in got) == ["new", "old"]  # 旧的也给出，由调用方按seq分
+    assert 0.45 <= took < 2  # 等到了新的才走（旧的0.15秒就回来了）；新的一到就走，不等满
+
+
+def test_waiting_gives_up_at_the_deadline_when_only_old_replies_came(monkeypatch):
+    page = scripted_page(monkeypatch, [(0.05, done("old"))])
+    page._on_event(sent("old"))
+    mark = page.request_mark()
+    t = time.monotonic()
+    got = page.responses("/api/", settle=0, wait=0.6, after=mark)
+    assert [r["seq"] <= mark for r in got] == [True] and time.monotonic() - t >= 0.6
+    # 不给after时，任何一个收完都算等到了
+    page = scripted_page(monkeypatch, [(0.05, done("old"))])
+    page._on_event(sent("old"))
+    t = time.monotonic()
+    assert len(page.responses("/api/", settle=0, wait=3)) == 1 and time.monotonic() - t < 2
+
+
+def test_request_the_page_canceled_is_told_apart_from_one_that_failed(monkeypatch):
+    page = scripted_page(monkeypatch, [])
+    for rid in ("gone", "down"):
+        page._on_event(sent(rid))
+    page._on_event(done("gone", errorText="net::ERR_ABORTED", canceled=True))
+    page._on_event(done("down", errorText="net::ERR_CONNECTION_RESET", canceled=False))
+    got = {r["url"][-4:]: r for r in page.responses("/api/", settle=0)}
+    assert got["gone"]["status"] == 0 and got["gone"]["canceled"] is True
+    assert got["down"]["status"] == 0 and "canceled" not in got["down"]

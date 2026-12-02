@@ -229,6 +229,8 @@ class Page:
                 self._requests[rid]["verify"] = str(verify)
         elif method in ("Network.loadingFinished", "Network.loadingFailed"):
             if rid in self._requests and rid not in self._finished:
+                if method == "Network.loadingFailed" and p.get("canceled"):
+                    self._requests[rid]["canceled"] = True  # 页面自己不要这个请求了
                 self._finished.append(rid)
 
     def goto(self, url: str, timeout: float = 45, settle: float = 2.0) -> str:
@@ -287,11 +289,12 @@ class Page:
     ) -> list[dict[str, Any]]:
         """页面自己发出的、地址里带part的接口请求里，已经收完的那些。每个只给一次。
 
+        「收完」包括没成功的：请求失败、被页面自己取消的也在里面（没收到响应头时status为0）。
         wait：最多再等这么久，等到至少有一个收完就提前往下走（滚动后接口回得慢时用）。
         after：等的时候只算request_mark()之后才发出的请求；更早发出、这时才收完的也一并给出
         （调用方按seq分开：旧请求的风控信号照样要看，数据不一定要）。
-        每项：{"url", "status", "json", "seq"}，响应头要求过验证时多一个"verify"。
-        内容取不到或不是JSON时json为None。
+        每项：{"url", "status", "json", "seq"}，响应头要求过验证时多一个"verify"，
+        被页面自己取消的多一个"canceled"。内容取不到或不是JSON时json为None。
         """
         def mine(info: dict[str, Any] | None) -> bool:
             return info is not None and part in info["url"]
@@ -321,8 +324,9 @@ class Page:
                 pass
             item = {"url": info["url"], "status": info["status"], "json": body,
                     "seq": info.get("seq", 0)}
-            if info.get("verify"):
-                item["verify"] = info["verify"]
+            for extra in ("verify", "canceled"):
+                if info.get(extra):
+                    item[extra] = info[extra]
             out.append(item)
         return out
 

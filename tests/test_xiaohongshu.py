@@ -14,6 +14,8 @@ from social_listening_pipeline.config import Config
 from social_listening_pipeline.errors import ItemUnavailable, LoginRequired, RiskControl
 from social_listening_pipeline.platforms import xiaohongshu as xhs
 from social_listening_pipeline.platforms.xiaohongshu.collector import (
+    _PROMPT_TEXT,
+    SCROLL_WAIT,
     CollectError,
     XiaohongshuCollector,
     check_api,
@@ -141,6 +143,7 @@ class FakePage:
         self.actions: list[str] = []
         self.seq = 0
         self.marked = 0
+        self.asked: list[tuple[str, float, int]] = []  # 每次要接口响应时：(哪个接口, 等多久, after)
 
     def goto(self, url):
         self.opened.append(url)
@@ -188,7 +191,7 @@ class FakePage:
             self._queue += [dict(r, _seq=self.marked) for r in self.now.get("late", [])]
             self._enqueue(f)
             return "clicked"
-        if "createTreeWalker" in expression:  # 页面上平台给的提示
+        if expression == _PROMPT_TEXT:  # 页面上平台给的提示
             return self.now["text"]
         raise AssertionError(expression)
 
@@ -202,6 +205,7 @@ class FakePage:
         return self.seq
 
     def responses(self, part, settle=0.5, wait=0.0, after=0):
+        self.asked.append((part, wait, after))
         got = [r for r in self._queue if part in r["url"]]
         self._queue = [r for r in self._queue if r not in got]
         return [{**{k: v for k, v in r.items() if k != "_seq"}, "seq": r.get("_seq", 0)}
@@ -769,6 +773,8 @@ def test_search_switches_to_the_video_filter_when_it_can():
     refs = c.refs_for_topic("贵州考公", 3)
     assert [r.rsplit("/", 1)[1] for r in refs] == v[1:4]  # 筛选后的结果，混排那批不要了
     assert page.actions == ["open-filter", "wait 1.0", "pick-video"] and page.scrolls == []
+    # 点了之后等的是「点之后才发出的请求」：只有旧请求回来不能算等到了
+    assert page.marked > 0 and page.asked[-1] == ("/search/notes", 1.0, page.marked)
 
 
 @pytest.mark.parametrize("filter_state", [None, "no-panel", "no-option"])
@@ -797,6 +803,8 @@ def test_search_that_cannot_go_on_although_more_was_promised_is_an_error(moves, 
 
 @pytest.mark.parametrize("text, kind", [
     ("搜索次数已达今日上限", RiskControl),
+    ("今日搜索次数已达上限", RiskControl),
+    ("当前搜索次数已达到上限，明天再来", RiskControl),
     ("Security Verification", RiskControl),
     ("登录后查看搜索结果", LoginRequired),
 ])
@@ -1076,10 +1084,30 @@ def test_verification_jump_arriving_together_with_filtered_results_is_caught():
 
 
 def test_late_mixed_reply_during_scrolling_after_the_filter_is_ignored():
+    """点筛选前发出、滚动时才回来的混排结果：卡片不要，它说的「没有更多了」也不作数。"""
     c, page = make()
     page.sites["/search_result"] = {
         "api": [api("/v1/search/notes", {"items": search_cards(["a" * 24]), "has_more": True})],
-        "late": [api("/v1/search/notes", {"items": [], "has_more": False})],
+        "filter": [api("/v1/search/notes", {"items": search_cards(["b" * 24]),
+                                            "has_more": True})],
+        "late_on_scroll": [api("/v1/search/notes", {"items": search_cards(["d" * 24]),
+                                                    "has_more": False})],
+        "on_scroll": [[], [api("/v1/search/notes", {"items": search_cards(["c" * 24]),
+                                                    "has_more": False})]],
+    }
+    refs = c.refs_for_topic("贵州考公", 5)
+    assert [r.rsplit("/", 1)[1] for r in refs] == ["b" * 24, "c" * 24]
+    assert len(page.scrolls) == 2  # 第一次滚只回来了旧的：没当成到底，接着滚
+    # 滚动后等接口，而且等的是筛选之后发出的请求
+    assert page.asked[-2:] == [("/search/notes", SCROLL_WAIT, page.marked)] * 2
+
+
+def test_late_mixed_reply_arriving_after_the_click_is_dropped_once_filtered():
+    """点之后才回来的混排结果（点的时候入队）：切过去了就不要。"""
+    c, page = make()
+    page.sites["/search_result"] = {
+        "api": [api("/v1/search/notes", {"items": search_cards(["a" * 24]), "has_more": True})],
+        "late": [api("/v1/search/notes", {"items": search_cards(["d" * 24]), "has_more": False})],
         "filter": [api("/v1/search/notes", {"items": search_cards(["b" * 24]),
                                             "has_more": True})],
         "on_scroll": [[api("/v1/search/notes", {"items": search_cards(["c" * 24]),
@@ -1087,6 +1115,17 @@ def test_late_mixed_reply_during_scrolling_after_the_filter_is_ignored():
     }
     refs = c.refs_for_topic("贵州考公", 5)
     assert [r.rsplit("/", 1)[1] for r in refs] == ["b" * 24, "c" * 24]
+
+
+def test_search_without_the_filter_waits_for_any_reply_while_scrolling():
+    c, page = make()
+    page.sites["/search_result"] = {
+        "api": [api("/v1/search/notes", {"items": search_cards(["a" * 24]), "has_more": True})],
+        "on_scroll": [[api("/v1/search/notes", {"items": search_cards(["b" * 24]),
+                                                "has_more": False})]],
+    }
+    assert len(c.refs_for_topic("贵州考公", 5)) == 2
+    assert page.asked[-1] == ("/search/notes", SCROLL_WAIT, 0)
 
 
 def test_late_mixed_reply_without_has_more_keeps_the_promise_of_more():
@@ -1157,3 +1196,104 @@ def test_late_risk_reply_arriving_while_scrolling_after_the_filter_stops_everyth
     with pytest.raises(RiskControl):
         c.refs_for_topic("贵州考公", 5)
 
+
+# ---------- 筛选前发出的旧请求：风控照认，取消、失败不拖累筛选后的搜索 ----------
+
+CANCELED = {"url": "https://edith.xiaohongshu.com/api/sns/web/v1/search/notes", "status": 0,
+            "json": None, "canceled": True}  # 页面换了筛选条件，自己把上一个请求取消了
+FAILED = {"url": "https://edith.xiaohongshu.com/api/sns/web/v1/search/notes", "status": 500,
+          "json": None}
+
+
+def filtered_site(**more):
+    return {
+        "api": [api("/v1/search/notes", {"items": search_cards(["a" * 24]), "has_more": True})],
+        "filter": [api("/v1/search/notes", {"items": search_cards(["b" * 24]),
+                                            "has_more": True})],
+        "on_scroll": [[api("/v1/search/notes", {"items": search_cards(["c" * 24]),
+                                                "has_more": False})]],
+        **more,
+    }
+
+
+@pytest.mark.parametrize("when", ["late", "late_on_scroll"])  # 点的时候回来、滚动时才回来
+@pytest.mark.parametrize("old", [CANCELED, FAILED, {**FAILED, "status": 200}])
+def test_old_request_canceled_or_failed_does_not_break_the_filtered_search(when, old):
+    c, page = make()
+    page.sites["/search_result"] = filtered_site(**{when: [old]})
+    refs = c.refs_for_topic("贵州考公", 5)
+    assert [r.rsplit("/", 1)[1] for r in refs] == ["b" * 24, "c" * 24]
+
+
+@pytest.mark.parametrize("when", ["late", "late_on_scroll"])
+@pytest.mark.parametrize("old, kind", [
+    (api("/v1/search/notes", None, status=429), RiskControl),
+    ({**FAILED, "status": 461, "verify": "102"}, RiskControl),
+    (api("/v1/search/notes", None, code=300011), RiskControl),
+    ({**FAILED, "status": 200, "json": {"code": -1, "msg": "搜索次数已达今日上限"}}, RiskControl),
+    (api("/v1/search/notes", None, code=-100), LoginRequired),
+])
+def test_old_request_saying_blocked_still_stops_the_filtered_search(when, old, kind):
+    c, page = make()
+    page.sites["/search_result"] = filtered_site(**{when: [old]})
+    with pytest.raises(kind):
+        c.refs_for_topic("贵州考公", 5)
+
+
+def test_new_request_that_fails_after_the_filter_is_still_an_error():
+    """放过的只是旧请求。筛选后的请求失败了照样报错，不当成没有更多。"""
+    c, page = make()
+    page.sites["/search_result"] = filtered_site(on_scroll=[[FAILED]])
+    with pytest.raises(CollectError, match="状态500"):
+        c.refs_for_topic("贵州考公", 5)
+    page.sites["/search_result"] = filtered_site(filter=[FAILED])
+    with pytest.raises(CollectError, match="状态500"):
+        c.refs_for_topic("贵州考公", 5)
+
+
+def test_filter_not_taking_effect_keeps_mixed_replies_strict_except_canceled_ones():
+    """点了却没等到筛选结果：接着按混排翻。这时混排那边的回应是要用的——
+    被页面取消的不算失败，真失败了的要报错，不能当没发生过。"""
+    c, page = make()
+    site = filtered_site(filter=[], late=[CANCELED, api("/v1/search/notes", {
+        "items": search_cards(["d" * 24]), "has_more": True})])
+    page.sites["/search_result"] = site
+    refs = c.refs_for_topic("贵州考公", 5)
+    assert [r.rsplit("/", 1)[1] for r in refs] == ["a" * 24, "d" * 24, "c" * 24]
+    page.sites["/search_result"] = {**site, "late": [FAILED]}
+    with pytest.raises(CollectError, match="状态500"):
+        c.refs_for_topic("贵州考公", 5)
+
+
+def test_old_replies_trickling_in_before_the_filtered_one_are_all_sorted_out():
+    """筛选结果第三轮才到，前两轮各回来一个旧请求：一个被取消、一个带着数据。都不要。"""
+    c, page = make()
+    page.sites["/search_result"] = filtered_site(filter=[])
+    real, polls = page.responses, []
+    mixed = api("/v1/search/notes", {"items": search_cards(["d" * 24]), "has_more": False})
+
+    def trickle(part, settle=0.5, wait=0.0, after=0):
+        if after and len(page.scrolls) == 0:
+            polls.append(1)
+            if len(polls) <= 2:
+                page._queue.append(dict([CANCELED, mixed][len(polls) - 1], _seq=after))
+            elif len(polls) == 3:
+                page._enqueue([api("/v1/search/notes", {"items": search_cards(["b" * 24]),
+                                                        "has_more": True})])
+        return real(part, settle, wait, after)
+
+    page.responses = trickle
+    refs = c.refs_for_topic("贵州考公", 5)
+    assert [r.rsplit("/", 1)[1] for r in refs] == ["b" * 24, "c" * 24] and len(polls) == 3
+
+
+def test_check_blocked_only_looks_for_blocking_signals():
+    from social_listening_pipeline.platforms.xiaohongshu.collector import check_blocked
+
+    check_blocked([CANCELED, FAILED, {"status": 200, "json": None},
+                   {"status": 200, "json": {"code": 300014, "success": False}}])
+    check_blocked([{"status": 200, "json": {"code": -101}}], logged_in=False)
+    with pytest.raises(LoginRequired):
+        check_blocked([{"status": 200, "json": {"code": -101}}], logged_in=True)
+    with pytest.raises(CollectError, match="状态0"):
+        check_api([CANCELED])  # 别处照旧：请求没发成不能当成没有数据

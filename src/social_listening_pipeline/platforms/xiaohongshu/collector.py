@@ -44,8 +44,10 @@ NEED_LOGIN_CODES = {-101}  # 无登录信息：这一项要登录才给
 # 代码-1是笼统的失败，带着这些字时是被限了（比如「搜索次数已达今日上限」）
 # 只认明确的说法：「系统异常」「参数异常」这类笼统的失败不算，记为一般失败、下次重试
 LIMIT_WORDS = ("上限", "频繁", "限制", "验证", "账号异常", "频次异常", "环境异常", "访问异常")
+# 页面卡住、该有的数据没拿到时才拿这些词去对平台的提示（不含用户写的内容，见_PROMPT_TEXT）
 RISK_TEXT = ("请通过验证", "访问频繁", "安全验证", "滑块", "操作频繁", "安全限制", "访问频次异常",
-             "请求太频繁", "今日上限", "账号异常", "Security Verification", "Requests too frequent")
+             "请求太频繁", "今日上限", "已达上限", "达到上限", "账号异常",
+             "Security Verification", "Requests too frequent")
 LOGIN_TEXT = ("登录后查看搜索结果",)
 GONE_TEXT = ("笔记不存在", "已被删除", "已删除", "内容不存在", "违规", "仅作者可见", "私密笔记")
 NO_ACCESS_TEXT = ("暂时无法浏览",)
@@ -90,27 +92,38 @@ _STATE = "(() => {{ const s = window.__INITIAL_STATE__ || {{}};" \
 
 
 # 页面上平台给的提示：只取显示出来的字，跳过用户写的内容，
-# 免得把标题、评论里的「安全验证」「滑块」或者隐藏的、脚本里的字当成平台在拦人
-_PROMPT_TEXT = """(() => {
-  if (!document.body) return '';
-  // 只看真的显示出来的字（display、visibility、透明度都算）；跳过脚本，
-  // 以及笔记卡片、笔记正文、评论这些用户写的内容。同一行里被标签拆开的字连起来读
+# 免得把标题、评论里的「安全验证」「滑块」或者隐藏的、脚本里的字当成平台在拦人。
+# 怎么把字连成行交给浏览器自己（innerText：同一行里被标签拆开的字连着、不同块的字分行、
+# 空格照页面上的样子、display:none和visibility:hidden的不算、脚本不算）；这里只管哪些不读：
+# 用户写的内容（笔记卡片、笔记正文、评论）和全透明的。里面夹着不读的东西的容器不整个丢掉，
+# 进去一层层分着读，所以卡片外面、评论外面的平台提示照样读得到。
+_PROMPT_TEXT = r"""(() => {
+  const body = document.body;
+  if (!body) return '';
   const mine = '.note-item, .comment-item, #detail-desc, .note-text';
-  const shown = el => typeof el.checkVisibility === 'function'
-    ? el.checkVisibility({checkOpacity: true, checkVisibilityCSS: true,
-                          opacityProperty: true, visibilityProperty: true})
-    : el.getClientRects().length > 0;
-  let out = '';
-  const walk = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-  for (let n = walk.nextNode(); n && out.length < 3000; n = walk.nextNode()) {
-    const el = n.parentElement;
-    const t = (n.nodeValue || '').replace(/\\s+/g, ' ');
-    if (!t.trim() || !el || el.closest('script, style, noscript, template')) continue;
-    if (el.closest(mine) || !shown(el)) continue;
-    const inline = getComputedStyle(el).display.startsWith('inline');
-    out += (inline ? '' : '\\n') + t;
-  }
-  return out;
+  const skip = new Set(body.querySelectorAll(mine));
+  for (const el of body.querySelectorAll('*'))
+    if (parseFloat(getComputedStyle(el).opacity) === 0) skip.add(el);
+  const mixed = new Set();  // 里面夹着不读的东西的元素
+  for (const el of skip)
+    for (let p = el.parentElement; p && !mixed.has(p); p = p.parentElement) mixed.add(p);
+  const read = el => {  // 这个元素（已知是显示着的、要读的）里的字
+    if (!mixed.has(el)) return el.innerText || '';
+    const seen = getComputedStyle(el).visibility === 'visible';
+    let out = '';
+    for (const n of el.childNodes) {
+      if (n.nodeType === 3 && seen) out += n.nodeValue.replace(/\s+/g, ' ');
+      if (n.nodeType !== 1) continue;
+      const display = getComputedStyle(n).display;
+      if (display === 'none') continue;
+      if (skip.has(n) || n.tagName === 'BR') out += '\n';  // 隔着一块不读的：前后不是一句话
+      else out += display.startsWith('inline') ? read(n) : '\n' + read(n) + '\n';
+    }
+    return out;
+  };
+  if (skip.has(body) || getComputedStyle(body).display === 'none') return '';
+  return read(body).replace(/[^\S\n]+/g, ' ').replace(/ ?\n[ \n]*/g, '\n')
+    .trim().slice(0, 20000);
 })()"""
 
 
@@ -131,6 +144,33 @@ class PageLike(Protocol):
     def wait(self, seconds: float) -> None: ...
 
 
+def _blocked(r: dict[str, Any], logged_in: bool) -> None:
+    """一个接口回应是不是在说「被拦了」「要登录」。是就抛出；只是没成功的不管。"""
+    status, body = r.get("status"), r.get("json")
+    code = body.get("code") if isinstance(body, dict) else None
+    if status in RISK_STATUS or code in RISK_CODES:
+        raise RiskControl(f"小红书风控：接口返回{status}，代码{code}")
+    if r.get("verify"):
+        raise RiskControl(f"小红书风控：要求过验证（{str(r['verify'])[:20]}）")
+    msg = str(body.get("msg") or "") if isinstance(body, dict) else ""
+    if code == -1 and any(w in msg for w in LIMIT_WORDS):
+        raise RiskControl(f"小红书风控：{msg[:60]}")
+    if code in NEED_LOGIN_CODES and not logged_in:
+        return  # 游客看不到这一项，不是出错
+    if status == 401 or code in LOGIN_CODES or code in NEED_LOGIN_CODES:
+        raise LoginRequired(f"小红书登录已过期。{HOW_TO_LOGIN}")
+
+
+def check_blocked(responses: list[dict[str, Any]], logged_in: bool = True) -> None:
+    """只看有没有被拦、要不要登录，不管请求成没成功。
+
+    给「数据用不上、信号还得认」的回应用：切到只看视频之后，混排那边迟到的回应数据不要了，
+    请求被页面自己取消、失败了也无所谓，但它带回来的429、风控码照样说明账号被限了。
+    """
+    for r in responses:
+        _blocked(r, logged_in)
+
+
 def check_api(responses: list[dict[str, Any]], logged_in: bool = True) -> list[dict[str, Any]]:
     """页面自己发的接口请求有没有被拦、有没有失败。有就抛出，不让调用方把缺了的当成没有。
 
@@ -139,19 +179,11 @@ def check_api(responses: list[dict[str, Any]], logged_in: bool = True) -> list[d
     """
     usable = []
     for r in responses:
+        _blocked(r, logged_in)
         status, body = r.get("status"), r.get("json")
         code = body.get("code") if isinstance(body, dict) else None
-        if status in RISK_STATUS or code in RISK_CODES:
-            raise RiskControl(f"小红书风控：接口返回{status}，代码{code}")
-        if r.get("verify"):
-            raise RiskControl(f"小红书风控：要求过验证（{str(r['verify'])[:20]}）")
-        msg = str(body.get("msg") or "") if isinstance(body, dict) else ""
-        if code == -1 and any(w in msg for w in LIMIT_WORDS):
-            raise RiskControl(f"小红书风控：{msg[:60]}")
-        if code in NEED_LOGIN_CODES and not logged_in:
-            continue
-        if status == 401 or code in LOGIN_CODES or code in NEED_LOGIN_CODES:
-            raise LoginRequired(f"小红书登录已过期。{HOW_TO_LOGIN}")
+        if code in NEED_LOGIN_CODES:
+            continue  # 走到这里只能是没登录
         if not isinstance(status, int) or status == 0 or status >= 400:
             raise CollectError(f"小红书接口请求失败（状态{status}）")
         if not isinstance(body, dict):
@@ -271,8 +303,9 @@ class XiaohongshuCollector:
             got = self.page.responses(part, wait=reply_wait, after=after)
             self.throttle.mark()
             self._check_page()
-            # 旧请求（after之前发出的，比如筛选前混排那边的）：风控照样要认，数据不要
-            got = [r for r in check_api(got, self.logged_in) if r.get("seq", 0) > after]
+            # after之前发出的请求（筛选前混排那边的）：数据不要，成没成功也不管，只认风控信号
+            check_blocked(got, self.logged_in)
+            got = check_api([r for r in got if r.get("seq", 0) > after], self.logged_in)
             for r in got:
                 data = r["json"].get("data") or {}
                 take(data)
@@ -344,17 +377,17 @@ class XiaohongshuCollector:
         cards: list[dict[str, Any]] = []
         take = lambda d: cards.extend(d.get("items") or [])  # noqa: E731
         more, told = self._search_first_screen(cards, take)
-        after = 0  # 切到只看视频之后，只认那之后发出的请求，混排那边迟到的一律不要
+        after = 0  # 切到只看视频之后，只要那之后发出的请求带回来的数据
         if cards and more:  # 混排第一屏就到底了的话，筛不筛都一样
-            leftover, switched, mark = self._only_videos()
-            if switched is not None:
+            switched, got, mark = self._only_videos()
+            if switched:
                 cards.clear()
-                more, told = self._read_search_replies(switched, take)
+                more, told = self._read_search_replies(got, take)
                 after = mark
             else:
-                # 没切过去（或切没切过去说不准）：点筛选前混排那边迟到的结果照收；
+                # 没切过去（或切没切过去说不准）：点筛选前后混排那边回来的结果照收；
                 # 它明说了有没有更多才更新，没说就沿用之前的判断
-                more, told = self._read_search_replies(leftover, take, more, told)
+                more, told = self._read_search_replies(got, take, more, told)
         if not cards and more and not told:
             self._check_page()
             self._check_blocked_text()
@@ -403,43 +436,45 @@ class XiaohongshuCollector:
                 told = more
         return more, told
 
-    def _only_videos(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]] | None, int]:
-        """点「视频」筛选。返回（点之前混排那边迟到的结果, 筛选后平台重新给的结果或None,
-        点之前的请求编号）。
+    def _only_videos(self) -> tuple[bool, list[dict[str, Any]], int]:
+        """点「视频」筛选。返回（切过去了没有, 结果, 点之前的请求编号）。
 
-        只认点筛选之后才发出的请求：之前发出、这时才回来的是混排的，不能当成筛选结果。
+        切过去了：结果是筛选后平台重新给的。分辨办法是只认点之后才发出的请求；
+        之前发出、这时才回来的是混排的，数据不要，被页面取消或失败了也不管，只认风控信号。
+        没切过去：结果是这期间混排那边回来的，照旧算数（失败了就报错，不能当没发生过）；
+        只有点了之后被页面自己取消的那些不算失败。
         等新结果回来之后才记下请求时刻，免得接下来的第一次滚动不隔开就发。
         """
         self.throttle.wait()
-        leftover: list[dict[str, Any]] = []
-        before = 0
+        mixed: list[dict[str, Any]] = []
+        mark = 0
         try:
             try:
                 if self.page.eval_json(_OPEN_FILTER) != "opened":
-                    return leftover, None, before
+                    return False, mixed, mark
                 self.page.wait(1.0)
-                leftover = check_api(self.page.responses("/search/notes", settle=0),
-                                     self.logged_in)
-                before = self.page.request_mark()
+                mixed = check_api(self.page.responses("/search/notes", settle=0), self.logged_in)
+                mark = self.page.request_mark()
                 picked = self.page.eval_json(_PICK_VIDEO)
             except BrowserError:
                 # 页面脚本跑到一半页面换了（常见的是被跳去验证页）：先看是不是验证页
                 self._check_page()
-                return leftover, None, before
+                return False, mixed, mark
             if picked != "clicked":
-                return leftover, None, before
+                return False, mixed, mark
+            old: list[dict[str, Any]] = []  # 点之前发出、点之后才回来的
             for _ in range(SEARCH_READY_POLLS):
                 self._check_page()
-                got = check_api(
-                    self.page.responses("/search/notes", wait=1.0, after=before), self.logged_in
-                )
-                leftover += [r for r in got if r.get("seq", 0) <= before]  # 点之前发出的，算混排
-                got = [r for r in got if r.get("seq", 0) > before]
-                if got:
+                got = self.page.responses("/search/notes", wait=1.0, after=mark)
+                check_blocked(got, self.logged_in)
+                old += [r for r in got if r.get("seq", 0) <= mark]
+                new = check_api([r for r in got if r.get("seq", 0) > mark], self.logged_in)
+                if new:
                     self._check_page()
-                    return leftover, got, before
+                    return True, new, mark
             self._check_page()  # 最后一轮没等到结果时也可能刚好跳走了
-            return leftover, None, before
+            mixed += check_api([r for r in old if not r.get("canceled")], self.logged_in)
+            return False, mixed, mark
         finally:
             self.throttle.mark()
 
