@@ -244,8 +244,8 @@ class Client:
         if self._wbi and time.monotonic() - self._wbi[1] < WBI_KEY_TTL:
             return self._wbi[0]
         img = self.get_json("https://api.bilibili.com/x/web-interface/nav").get("wbi_img") or {}
-        img_key, sub_key = _key_from_url(img.get("img_url", "")), _key_from_url(
-            img.get("sub_url", ""))
+        img_key = _key_from_url(img.get("img_url") or "")
+        sub_key = _key_from_url(img.get("sub_url") or "")
         if len(img_key + sub_key) < 64:
             raise CollectError("nav接口没有给出签名密钥（wbi_img）")
         self._wbi = (mixin_key(img_key, sub_key), time.monotonic())
@@ -256,9 +256,9 @@ class Client:
 
     def get_wbi_json(self, url: str, params: dict[str, Any], **kw: Any) -> dict[str, Any]:
         """请求需要签名的网页版接口。取密钥本身也是一次请求，之后照常隔开再发。"""
-        cached = self._wbi is not None
+        before = self._wbi
         key = self.wbi_key()
-        if not cached:
+        if self._wbi is not before:  # 刚去nav取过密钥（第一次，或缓存过期后重取）
             self.throttle.wait()
         return self.get_json(f"{url}?{wbi_query(params, key, int(time.time()))}", **kw)
 

@@ -109,7 +109,7 @@ class BilibiliCollector:
             try:
                 return self.client.get_wbi_json(
                     "https://api.bilibili.com/x/web-interface/wbi/search/type", params,
-                    referer=f"https://search.bilibili.com/all?keyword={quote(topic)}",
+                    referer=f"https://search.bilibili.com/all?keyword={quote(topic, safe='')}",
                     origin="https://search.bilibili.com",
                 )
             except RiskControl as e:
@@ -134,7 +134,7 @@ class BilibiliCollector:
         return urls
 
     def video_id_of(self, ref: str) -> str | None:
-        """不发请求就能从链接里看出视频编号时返回它。搜索结果是av号链接，看不出，返回None。"""
+        """不发请求就能从链接里看出视频编号（BV号）时返回它，看不出返回None。"""
         return bv_from(ref.split("?", 1)[0].split("#", 1)[0])
 
     # ---- 每条视频的三个动作 ----

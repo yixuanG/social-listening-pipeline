@@ -598,7 +598,8 @@ def _search_setup(monkeypatch, tmp_path, pages):
     monkeypatch.setattr(c, "get_json", api)
     retry_waits = []
     monkeypatch.setattr(runner, "sleep", lambda s: retry_waits.append(s))
-    return BilibiliCollector(c), api, slept, retry_waits
+    monkeypatch.setattr(client_mod.time, "monotonic", lambda: now[0])  # 密钥缓存也用假时钟
+    return BilibiliCollector(c), api, slept, retry_waits, now
 
 
 def test_topic_search_uses_signed_api_and_returns_bv_links(monkeypatch, tmp_path):
@@ -607,7 +608,7 @@ def test_topic_search_uses_signed_api_and_returns_bv_links(monkeypatch, tmp_path
                                    _hit("x", "ketang"), _hit("BV1aa411c7aa")]},
         {"numPages": 3, "result": [_hit("BV1cc411c7cc"), _hit("BV1dd411c7dd")]},
     ]
-    c, api, slept, _ = _search_setup(monkeypatch, tmp_path, pages)
+    c, api, slept, _, _ = _search_setup(monkeypatch, tmp_path, pages)
     refs = c.refs_for_topic("贵州 考公", 3)
     assert refs == ["https://www.bilibili.com/video/BV1aa411c7aa/",
                     "https://www.bilibili.com/video/BV1bb411c7bb/",
@@ -625,25 +626,38 @@ def test_topic_search_uses_signed_api_and_returns_bv_links(monkeypatch, tmp_path
 
 
 def test_topic_search_stops_at_last_page_or_empty_page(monkeypatch, tmp_path):
-    c, api, _, _ = _search_setup(monkeypatch, tmp_path, [
+    c, api, _, _, _ = _search_setup(monkeypatch, tmp_path, [
         {"numPages": 1, "result": [_hit("BV1aa411c7aa")]}])
     assert len(c.refs_for_topic("考研", 100)) == 1 and len(api.searches()) == 1
-    c, api, _, _ = _search_setup(monkeypatch, tmp_path, [
+    c, api, _, _, _ = _search_setup(monkeypatch, tmp_path, [
         {"numPages": 5, "result": [_hit("BV1aa411c7aa")]}, {"numPages": 5, "result": []}])
     assert len(c.refs_for_topic("考研", 100)) == 1 and len(api.searches()) == 2
 
 
 def test_topic_search_retries_412_once_after_long_wait_with_fresh_key(monkeypatch, tmp_path):
-    c, api, _, retry_waits = _search_setup(monkeypatch, tmp_path, [
+    c, api, slept, retry_waits, _ = _search_setup(monkeypatch, tmp_path, [
         RiskControl("B站风控：HTTP 412"), {"numPages": 1, "result": [_hit("BV1aa411c7aa")]}])
     assert len(c.refs_for_topic("考研", 5)) == 1
     assert len(api.searches()) == 2
     assert len(retry_waits) == 1 and 20 <= retry_waits[0] <= 40
     assert len([x for x in api.calls if "/nav" in x[0]]) == 2  # 重试前换了一遍签名密钥
+    # 两次取密钥之后都隔开再发搜索
+    assert len(slept) == 2 and all(3 <= s <= 10 for s in slept)
+
+
+def test_expired_wbi_key_is_fetched_again_and_followed_by_a_gap(monkeypatch, tmp_path):
+    hit = {"numPages": 1, "result": [_hit("BV1aa411c7aa")]}
+    c, api, slept, _, now = _search_setup(monkeypatch, tmp_path, [hit, hit])
+    c.refs_for_topic("考研", 5)
+    now[0] += client_mod.WBI_KEY_TTL + 1
+    slept.clear()
+    c.refs_for_topic("考研", 5)
+    assert len([x for x in api.calls if "/nav" in x[0]]) == 2
+    assert len(slept) == 1 and 3 <= slept[0] <= 10  # 重取密钥后没有紧接着发搜索
 
 
 def test_topic_search_stops_after_second_412(monkeypatch, tmp_path):
-    c, api, _, retry_waits = _search_setup(monkeypatch, tmp_path, [
+    c, api, slept, retry_waits, _ = _search_setup(monkeypatch, tmp_path, [
         RiskControl("B站风控：HTTP 412"), RiskControl("B站风控：HTTP 412")])
     with pytest.raises(RiskControl):
         c.refs_for_topic("考研", 5)
@@ -658,7 +672,7 @@ def test_topic_search_stops_after_second_412(monkeypatch, tmp_path):
     CollectError("返回码-500 服务器错误"),
 ])
 def test_topic_search_does_not_retry_other_failures(monkeypatch, tmp_path, err):
-    c, api, _, retry_waits = _search_setup(monkeypatch, tmp_path, [err])
+    c, api, slept, retry_waits, _ = _search_setup(monkeypatch, tmp_path, [err])
     with pytest.raises(type(err)):
         c.refs_for_topic("考研", 5)
     assert len(api.searches()) == 1 and retry_waits == []
@@ -722,3 +736,34 @@ def test_ytdlp_uses_the_same_user_agent(monkeypatch, tmp_path):
         seen.append(args) or runner.Result(0, "{}", "")))
     Client(None, no_wait(), tmp_path / "tmp").ytdlp_json(["x"])
     assert seen[0][seen[0].index("--user-agent") + 1] == client_mod.USER_AGENT
+
+
+@pytest.mark.parametrize("status, body, word", [
+    (412, b"", "HTTP 412"),
+    (200, b'{"code": -412, "message": "request was banned"}', "返回码-412"),
+])
+def test_412_messages_that_search_retry_relies_on(tmp_path, status, body, word):
+    """搜索只对「HTTP 412」重试；JSON里的-412不重试。重试判断靠报错文字，这里把文字锁住。"""
+    def handler(h):
+        h.send_response(status)
+        h.send_header("Content-Length", str(len(body)))
+        h.end_headers()
+        h.wfile.write(body)
+
+    srv = _serve(handler)
+    try:
+        with pytest.raises(RiskControl) as e:
+            Client(None, no_wait(), tmp_path / "tmp").get_json(
+                f"http://127.0.0.1:{srv.server_port}/x")
+    finally:
+        srv.shutdown()
+    assert word in str(e.value)
+    assert ("HTTP 412" in str(e.value)) == (status == 412)
+
+
+def test_nav_without_keys_is_a_plain_failure(monkeypatch, tmp_path):
+    c = Client(None, no_wait(), tmp_path / "tmp")
+    monkeypatch.setattr(c, "get_json", lambda url, **kw: {"wbi_img": {"img_url": None}})
+    with pytest.raises(CollectError, match="wbi_img"):
+        c.wbi_key()
+
