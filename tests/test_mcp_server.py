@@ -288,3 +288,99 @@ def test_print_config_points_back_to_this_command(tmp_path):
     entry = json.loads(proc.stdout)["mcpServers"]["social-listening"]
     assert entry["command"] == sys.executable
     assert entry["args"][-3:] == ["mcp", "--config", str(config.resolve())]
+
+
+def test_relevance_includes_legacy_rows_and_skips_failed(library, conn):
+    db.save_relevance(conn, "bilibili", "BV1", "贵州考公", "partial", "提到省考", "m", "llm", "h")
+    # 旧版本的结论：只有is_relevant，没有三档
+    conn.execute("""INSERT INTO relevance (platform, video_id, topic, is_relevant, reason, status)
+                    VALUES ('bilibili', 'BV1', '申论', 0, '旧结论', 'done')""")
+    db.mark_relevance_failed(conn, "bilibili", "BV1", "进面", "超时")
+    conn.commit()
+    out = call(library, "get_video", {"platform": "bilibili", "video_id": "BV1"})
+    assert [(r["topic"], r["verdict"]) for r in out["relevance"]] == [
+        ("申论", "不相关"), ("贵州考公", "沾边"),
+    ]
+    topics = {t["topic"]: t for t in call(library, "library_overview")["relevance_by_topic"]}
+    assert topics["申论"]["irrelevant"] == 1 and topics["贵州考公"]["partial"] == 1
+    assert "进面" not in topics
+
+
+def test_overview_lists_recent_runs(library, conn):
+    run = db.start_run(conn, "bilibili", topic="贵州考公")
+    db.link_run(conn, run, "bilibili", "BV1")
+    conn.commit()
+    latest = call(library, "library_overview")["recent_runs"][0]
+    assert latest["run_id"] == run and latest["videos"] == 1 and latest["finished"] is False
+    assert len(latest["started"]) == 10
+
+
+def test_unknown_arguments_are_rejected(library):
+    text = error_text(library, "list_videos", {"topic": "申论"})
+    assert "topic" in text and "platform" in text
+    assert "不支持参数" in error_text(library, "library_overview", {"x": 1})
+
+
+def test_null_optional_arguments_mean_not_given(library):
+    out = call(library, "list_videos", {"run_id": None, "limit": None, "platform": None})
+    assert out["total"] == 3
+    assert call(library, "search_videos", {"query": "申论", "limit": None})["returned"] == 1
+
+
+def test_transcript_edges(library):
+    none = call(library, "get_video", {"platform": "bilibili", "video_id": "BV1",
+                                       "transcript_chars": 0})
+    assert none["transcript"]["text"] == "" and none["transcript"]["next_offset"] is None
+    past = call(library, "get_video", {"platform": "bilibili", "video_id": "BV1",
+                                       "transcript_offset": 10**6})
+    assert past["transcript"]["text"] == "" and past["transcript"]["next_offset"] is None
+
+
+def test_list_last_page_and_past_end(library):
+    assert call(library, "list_videos", {"offset": 2, "limit": 5})["next_offset"] is None
+    past = call(library, "list_videos", {"offset": 50})
+    assert past["videos"] == [] and past["next_offset"] is None
+
+
+def test_comments_with_unknown_likes_sort_last_and_replies_marked(library, conn):
+    db.replace_comments(conn, "bilibili", "BV1", [
+        Comment("bilibili", "BV1", "c1", "没赞数", author_name="甲"),
+        Comment("bilibili", "BV1", "c2", "回复", likes=1, author_name="乙", parent_id="c9"),
+    ])
+    conn.commit()
+    out = call(library, "get_video", {"platform": "bilibili", "video_id": "BV1"})
+    assert [(c["author"], c["is_reply"]) for c in out["comments"]] == [("乙", True), ("甲", False)]
+
+
+def test_comment_only_match_is_a_lead(library):
+    out = call(library, "search_videos", {"query": "求资料"})
+    assert out["results"][0]["evidence"] == "仅线索"
+    assert out["results"][0]["hits"][0]["source"] == "评论"
+
+
+def test_newer_library_and_broken_config(tmp_path):
+    (tmp_path / "data").mkdir()
+    newer = sqlite3.connect(tmp_path / "data" / "pipeline.db")
+    newer.execute("PRAGMA user_version=99")
+    newer.close()
+    config = tmp_path / "config.toml"
+    config.write_text(f'data_dir = "{tmp_path / "data"}"\n', encoding="utf-8")
+    assert "更新代码" in error_text(Server(config), "library_overview", {})
+    config.write_text("data_dir = [", encoding="utf-8")
+    assert "配置有问题" in error_text(Server(config), "library_overview", {})
+    assert "配置有问题" in error_text(Server(tmp_path), "library_overview", {})  # 路径是目录
+
+
+@pytest.mark.parametrize("message,code", [
+    ({"jsonrpc": "2.0", "id": 1, "method": "ping", "params": []}, -32602),
+    ({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+      "params": {"name": "library_overview", "arguments": []}}, -32602),
+    ({"jsonrpc": "2.0", "id": 1, "method": 123}, -32600),
+    ({"jsonrpc": "2.0", "id": 1}, -32600),
+])
+def test_malformed_requests(library, message, code):
+    assert rpc(library, message)["error"]["code"] == code
+
+
+def test_client_responses_are_ignored(library):
+    assert rpc(library, {"jsonrpc": "2.0", "id": 7, "result": {}}) is None

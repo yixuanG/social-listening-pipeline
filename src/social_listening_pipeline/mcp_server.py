@@ -10,6 +10,7 @@ import contextlib
 import json
 import sqlite3
 import sys
+import tomllib
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -23,8 +24,12 @@ SERVER_NAME = "social-listening-pipeline"
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 PLATFORM_NAMES = {"bilibili": "B站", "douyin": "抖音", "xiaohongshu": "小红书", "channels": "视频号"}
 FIELD_NAMES = {"title": "标题", "caption": "平台文案", "transcript": "逐字稿", "comment": "评论"}
-TRANSCRIPT_SOURCES = {"platform_subtitle": "平台字幕", "local": "本机语音转写"}
+TRANSCRIPT_SOURCES = {"platform_subtitle": "平台字幕", "local": "本机语音转写",
+                      "external": "外部转写"}
 VERDICTS = {"relevant": "相关", "partial": "沾边", "irrelevant": "不相关"}
+# 旧版本存的结论没有三档，只有is_relevant；口径同export._verdict
+_VERDICT_SQL = ("CASE WHEN verdict != '' THEN verdict WHEN is_relevant=1 THEN 'relevant' "
+                "WHEN is_relevant=0 THEN 'irrelevant' ELSE '' END")
 CHINA_TZ = timezone(timedelta(hours=8))  # 四个平台都是国内平台，日期按北京时间给
 
 EVIDENCE = "正文证据"
@@ -154,29 +159,35 @@ class Library:
         self.config_path = config_path
 
     def open(self) -> sqlite3.Connection:
-        try:
-            cfg = config_mod.load(self.config_path)
-        except config_mod.ConfigError as e:
-            raise ToolError(f"配置有问题：{e}") from e
+        cfg = self._config()
         path = cfg.db_path
         if not path.exists():
             raise ToolError(f"资料库还没有建：{path}。先在命令行运行一次 cpipe init")
         conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout=5000")
-        version = conn.execute("PRAGMA user_version").fetchone()[0]
-        if version != db.SCHEMA_VERSION:
-            conn.close()
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA busy_timeout=5000")
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
             if version > db.SCHEMA_VERSION:
                 raise ToolError("资料库比这份程序新，请更新代码")
-            raise ToolError("资料库需要升级：在命令行运行一次 cpipe status，会自动升级")
+            if version < db.SCHEMA_VERSION:
+                raise ToolError("资料库需要升级：在命令行运行一次 cpipe status，会自动升级")
+        except BaseException:
+            conn.close()
+            raise
         return conn
+
+    def _config(self) -> config_mod.Config:
+        try:
+            return config_mod.load(self.config_path)
+        except (config_mod.ConfigError, tomllib.TOMLDecodeError, OSError) as e:
+            raise ToolError(f"配置有问题：{e}") from e
 
     def name(self) -> str:
         """数据目录名；目录就叫data时用上一级的名字，好分清是哪个库。"""
         try:
-            data_dir = config_mod.load(self.config_path).data_dir
-        except config_mod.ConfigError:
+            data_dir = self._config().data_dir
+        except ToolError:
             return ""
         return data_dir.parent.name if data_dir.name == "data" else data_dir.name
 
@@ -211,7 +222,9 @@ _INT_CEILING = 10**9  # 再大的编号和位置都用不到；也避免超出SQ
 
 
 def _int_arg(args: dict, key: str, default: int, low: int, high: int = _INT_CEILING) -> int:
-    value = args.get(key, default)
+    value = args.get(key)
+    if value is None:  # 有的客户端把没填的可选参数传成null
+        value = default
     if isinstance(value, bool) or not isinstance(value, int):
         raise ToolError(f"参数{key}要是整数")
     if not low <= value <= high:
@@ -386,7 +399,7 @@ def tool_get_video(conn: sqlite3.Connection, args: dict) -> dict:
         {"topic": r["topic"], "verdict": VERDICTS.get(r["verdict"], "还没判出来"),
          "reason": r["reason"], "judged_by": "规则" if r["source"] == "rule" else r["model"]}
         for r in conn.execute(
-            """SELECT topic, verdict, reason, source, model FROM relevance
+            f"""SELECT topic, {_VERDICT_SQL} AS verdict, reason, source, model FROM relevance
                WHERE platform=? AND video_id=? AND status='done' ORDER BY topic""",
             (platform, video_id),
         )
@@ -479,7 +492,7 @@ def tool_list_videos(conn: sqlite3.Connection, args: dict) -> dict:
     if platform:
         where.append("v.platform=?")
         params.append(platform)
-    if "run_id" in args:
+    if args.get("run_id") is not None:
         run_id = _int_arg(args, "run_id", 0, 0)
         where.append("EXISTS (SELECT 1 FROM run_videos r WHERE r.run_id=? "
                      "AND r.platform=v.platform AND r.video_id=v.video_id)")
@@ -506,9 +519,9 @@ def tool_list_videos(conn: sqlite3.Connection, args: dict) -> dict:
     return {
         "total": total,
         "offset": offset,
-        "next_offset": offset + len(rows) if offset + len(rows) < total else None,
+        "next_offset": offset + len(rows) if rows and offset + len(rows) < total else None,
         "videos": [
-            {"platform": r["platform"], "platform_name": PLATFORM_NAMES.get(r["platform"]),
+            {"platform": r["platform"], "platform_name": PLATFORM_NAMES.get(r["platform"], r["platform"]),
              "video_id": r["video_id"], "title": _short(r["title"]), "url": r["url"],
              "creator": r["creator"], "published": _date(r["published_at"]),
              "likes": r["likes"], "has_transcript": bool(r["has_transcript"])}
@@ -529,7 +542,7 @@ def tool_library_overview(conn: sqlite3.Connection, args: dict, library: str = "
             "SELECT COUNT(*) FROM comments WHERE platform=?", (r["platform"],)
         ).fetchone()[0]
         platforms.append({
-            "platform": r["platform"], "platform_name": PLATFORM_NAMES.get(r["platform"]),
+            "platform": r["platform"], "platform_name": PLATFORM_NAMES.get(r["platform"], r["platform"]),
             "videos": r["videos"], "with_transcript": r["with_transcript"], "comments": comments,
         })
     runs = [
@@ -546,9 +559,10 @@ def tool_library_overview(conn: sqlite3.Connection, args: dict, library: str = "
         {"topic": r["topic"], "relevant": r["relevant"], "partial": r["partial"],
          "irrelevant": r["irrelevant"]}
         for r in conn.execute(
-            """SELECT topic, SUM(verdict='relevant') AS relevant, SUM(verdict='partial') AS partial,
-                      SUM(verdict='irrelevant') AS irrelevant
-               FROM relevance WHERE status='done' GROUP BY topic ORDER BY topic"""
+            f"""SELECT topic, SUM(v='relevant') AS relevant, SUM(v='partial') AS partial,
+                       SUM(v='irrelevant') AS irrelevant
+                FROM (SELECT topic, {_VERDICT_SQL} AS v FROM relevance WHERE status='done')
+                GROUP BY topic ORDER BY topic"""
         )
     ]
     return {
@@ -559,6 +573,8 @@ def tool_library_overview(conn: sqlite3.Connection, args: dict, library: str = "
         "relevance_by_topic": topics,
     }
 
+
+_ALLOWED_ARGS = {t["name"]: set(t["inputSchema"]["properties"]) for t in TOOLS}
 
 HANDLERS = {
     "search_videos": tool_search_videos,
@@ -584,6 +600,14 @@ class Server:
     def call_tool(self, name: str, args: dict) -> dict:
         if name != "library_overview" and name not in HANDLERS:
             raise LookupError(name)
+        allowed = _ALLOWED_ARGS[name]
+        unknown = sorted(set(args) - allowed)
+        if unknown:
+            # 静默忽略会让助手以为筛选或翻页生效了
+            return _tool_result(error=(
+                f"{name}不支持参数：{'、'.join(unknown)}。"
+                f"可用参数：{'、'.join(sorted(allowed)) or '无'}"
+            ))
         try:
             with contextlib.closing(self.library.open()) as conn:
                 if name == "library_overview":
@@ -611,7 +635,9 @@ class Server:
             return {"tools": TOOLS}
         if method == "tools/call":
             name = params.get("name")
-            args = params.get("arguments") or {}
+            args = params.get("arguments")
+            if args is None:
+                args = {}
             if not isinstance(name, str) or not isinstance(args, dict):
                 raise _RpcError(-32602, "tools/call要有工具名name和参数对象arguments")
             try:
@@ -631,14 +657,18 @@ class Server:
             message = json.loads(line)
         except ValueError:
             return {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "不是合法的JSON"}}
-        if not isinstance(message, dict) or "method" not in message:
-            if isinstance(message, dict) and "id" in message:
+        if not isinstance(message, dict) or not isinstance(message.get("method"), str):
+            if isinstance(message, dict) and "method" not in message and (
+                "result" in message or "error" in message
+            ):
                 return None  # 对方发来的响应；本服务不向对方发请求，忽略
             return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "无效请求"}}
         if "id" not in message:
             return None
         ident = message["id"]
-        params = message.get("params") or {}
+        params = message.get("params")
+        if params is None:
+            params = {}
         try:
             if not isinstance(params, dict):
                 raise _RpcError(-32602, "params要是对象")
