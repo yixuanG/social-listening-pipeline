@@ -481,5 +481,34 @@ def test_skill_only_mentions_tools_that_exist():
     mentioned = set(re.findall(r"`([a-z_]+)`", skill)) & {
         n for n in re.findall(r"`([a-z_]+)`", skill) if "_" in n
     }
-    fields = {"top_videos", "audience_questions", "by_month"}  # topic_brief返回的字段
+    # topic_brief的参数和返回字段
+    fields = {"top_videos", "audience_questions", "by_month", "questions_by_area", "max_minutes"}
     assert mentioned - fields <= names, mentioned - fields - names
+
+
+@pytest.mark.parametrize("text,areas", [
+    ("资料分析一篇做八九分钟，怎么提速", ["行测·资料分析", "备考规划"]),
+    ("申论归纳概括写不写总括词", ["申论·归纳概括"]),
+    ("申论到底怎么学", ["申论（总体）"]),
+    ("230分能进面吗", ["选岗和考情"]),
+    ("要是能上岸你怎么不考", []),
+    ("结构化面试怎么答", ["面试"]),
+])
+def test_exam_areas(text, areas):
+    from social_listening_pipeline.mcp_server import exam_areas
+
+    assert exam_areas(text) == areas
+
+
+def test_topic_brief_short_videos_skip_compilations(library, conn):
+    db.upsert_video(conn, Video("bilibili", "BV9", "https://b/BV9", "【全108集】贵州省考系统课",
+                                likes=99999, duration_seconds=60))
+    db.upsert_video(conn, Video("douyin", "d3", "https://d/d3", "贵州省考申论讲解",
+                                likes=10, duration_seconds=1200))
+    conn.commit()
+    everything = call(library, "topic_brief", {"query": "贵州省考"})
+    assert everything["top_videos"][0]["video_id"] == "BV9"
+    assert everything["top_videos"][0]["compilation"] is True
+    short = call(library, "topic_brief", {"query": "贵州省考", "max_minutes": 5})
+    ids = [v["video_id"] for v in short["top_videos"]]
+    assert ids == ["BV1"]  # 合集和超长的去掉；BV1时长不详，照常算

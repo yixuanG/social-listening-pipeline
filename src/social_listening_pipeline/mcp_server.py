@@ -179,8 +179,9 @@ TOOLS: list[dict[str, Any]] = [
         "description": (
             "一次拿到一个话题在库里的全貌，给选题、同行盘点、标题和开头参考用："
             "讲到这个词的视频按点赞排序（含博主、日期、时长、逐字稿开头一段）、做过这个话题的博主、"
-            "按月份的发布数量、这些视频评论区里观众提的问题（按点赞排序）。全部由程序统计，带出处。"
-            "只认字面，换几个具体说法分别调用效果更好。"
+            "按月份的发布数量、这些视频评论区里观众提的问题（按点赞排序）。"
+            "视频和提问都标了属于考试的哪一块（行测各模块、申论各题型、面试、备考规划、选岗考情），"
+            "并按块统计提问数。全部由程序统计，带出处。只认字面，换几个具体说法分别调用效果更好。"
         ),
         "inputSchema": {
             "type": "object",
@@ -191,6 +192,9 @@ TOOLS: list[dict[str, Any]] = [
                                "description": "列出多少条点赞最高的视频"},
                 "questions": {"type": "integer", "minimum": 0, "maximum": 50, "default": 15,
                               "description": "列出多少条观众提问"},
+                "max_minutes": {"type": "integer", "minimum": 1, "maximum": 600,
+                                "description": "只看不超过这么多分钟的视频（找短视频参考时用，比如5）；"
+                                               "同时去掉整套课程的合集。时长不详的照常算"},
             },
             "required": ["query"],
             "additionalProperties": False,
@@ -637,6 +641,37 @@ _QUESTION = re.compile(
 )
 _OPENING_CHARS = 120
 
+# 按关键词把视频和提问归到考试的哪一块。教学类在前，选岗考情放最后
+EXAM_AREAS: list[tuple[str, re.Pattern[str]]] = [(name, re.compile(words)) for name, words in [
+    ("行测·言语理解", r"言语|片段阅读|逻辑填空|选词填空|语句排序|成语|主旨题"),
+    ("行测·数量关系", r"数量关系|数学运算|工程问题|行程问题|排列组合|概率|数字推理|数资"),
+    ("行测·判断推理", r"判断推理|图形推理|图推|定义判断|类比推理|逻辑判断|逻辑题|翻译推理"),
+    ("行测·资料分析", r"资料分析|资料题|增长率|增长量|比重|速算"),
+    ("行测·常识和政治理论", r"常识|政治理论|时政"),
+    ("行测（总体）", r"行测"),
+    ("申论·归纳概括", r"归纳概括|概括题|概括"),
+    ("申论·综合分析", r"综合分析"),
+    ("申论·提出对策", r"提出对策|对策题|解决问题"),
+    ("申论·公文写作", r"贯彻执行|公文|应用文|情况汇报|倡议书|讲话稿"),
+    ("申论·大作文", r"大作文|文章写作|议论文"),
+    ("申论（总体）", r"申论"),
+    ("面试", r"面试|结构化|无领导|半结构"),
+    ("备考规划", r"备考|规划|零基础|小白|刷题|做题|题量|计划|复习|报班|课程|提速|正确率"),
+    ("选岗和考情", r"选岗|岗位|进面|分数线|报名人数|招录|竞争比|多少分|几分"),
+]]
+# 整套课程的合集：B站多P视频只给第一集的时长，按时长筛不掉，看标题认
+_COMPILATION = re.compile(r"全\s*\d+\s*[集节讲期]|\d+\s*集全|合集|全集|系统课|全套|一口气讲完")
+_AREA_OPENING_CHARS = 300  # 长逐字稿什么都会提到：只看标题和开头一段来归类
+
+
+def exam_areas(text: str) -> list[str]:
+    """一段文字涉及考试的哪几块。具体模块命中了，就不再标同一科的「总体」。"""
+    hits = [name for name, pattern in EXAM_AREAS if pattern.search(text)]
+    for subject in ("行测", "申论"):
+        if any(h.startswith(subject + "·") for h in hits):
+            hits = [h for h in hits if h != f"{subject}（总体）"]
+    return hits
+
 
 def _opening(text: str | None) -> str | None:
     """逐字稿开头一段（口播的前十几秒），空白压成一个空格。"""
@@ -651,6 +686,9 @@ def tool_topic_brief(conn: sqlite3.Connection, args: dict) -> dict:
     platform = _platform_arg(args)
     top_n = _int_arg(args, "top_videos", 10, 1, 30)
     question_n = _int_arg(args, "questions", 15, 0, 50)
+    max_minutes = args.get("max_minutes")
+    if max_minutes is not None:
+        max_minutes = _int_arg(args, "max_minutes", 0, 1, 600)
     if not normalize_text(query).strip():
         raise ToolError("话题词不能为空")
     matched = search.search(conn, query, platform=platform, limit=1_000_000)
@@ -667,8 +705,14 @@ def tool_topic_brief(conn: sqlite3.Connection, args: dict) -> dict:
                WHERE v.platform=? AND v.video_id=?""",
             (r.platform, r.video_id),
         ).fetchone()
-        if row is not None:
-            rows[(r.platform, r.video_id)] = row
+        if row is None:
+            continue
+        if max_minutes is not None and (
+            _COMPILATION.search(row["title"])
+            or (row["duration_seconds"] is not None and row["duration_seconds"] > max_minutes * 60)
+        ):
+            continue
+        rows[(r.platform, r.video_id)] = row
     sources = {(r.platform, r.video_id): [FIELD_NAMES.get(h.field, h.field) for h in r.hits
                                           if not h.tag_only] for r in evidence}
 
@@ -687,6 +731,8 @@ def tool_topic_brief(conn: sqlite3.Connection, args: dict) -> dict:
         "favorites": v["favorites"],
         "shares": v["shares"],
         "matched_in": sources.get((v["platform"], v["video_id"]), []),
+        "areas": exam_areas(v["title"] + " " + (v["transcript"] or "")[:_AREA_OPENING_CHARS]),
+        "compilation": bool(_COMPILATION.search(v["title"])),
         "opening": _opening(v["transcript"]),
     } for v in ranked[:top_n]]
 
@@ -724,7 +770,7 @@ def tool_topic_brief(conn: sqlite3.Connection, args: dict) -> dict:
                 candidates.append((c["likes"], text, v))
         candidates.sort(key=lambda x: (x[0] is None, -(x[0] or 0)))
         questions = [{
-            "question": text, "likes": likes,
+            "question": text, "likes": likes, "areas": exam_areas(text),
             "under_video": _short(v["title"], 40), "url": v["url"],
             "platform_name": PLATFORM_NAMES.get(v["platform"], v["platform"]),
         } for likes, text, v in candidates[:question_n]]
@@ -733,9 +779,17 @@ def tool_topic_brief(conn: sqlite3.Connection, args: dict) -> dict:
     for v in rows.values():
         name = PLATFORM_NAMES.get(v["platform"], v["platform"])
         by_platform[name] = by_platform.get(name, 0) + 1
+    # 所有提问（不止列出来的这几条）按考试的哪一块计数，教学类在前
+    area_counts: dict[str, int] = {}
+    if question_n and rows:
+        for _likes, text, _v in candidates:
+            for area in exam_areas(text) or ["其他"]:
+                area_counts[area] = area_counts.get(area, 0) + 1
+    order = [name for name, _ in EXAM_AREAS] + ["其他"]
+    questions_by_area = {a: area_counts[a] for a in order if a in area_counts}
     note = ("视频只算标题、文案或逐字稿里讲到这个词的；只在话题标签或评论里出现的不算。"
             "点赞数只在同一平台内可比，平台没给的留空。观众提问是按问号和「怎么」「有没有」等说法挑出来的，"
-            "不是全部评论。" + UNVERIFIED)
+            "不是全部评论。areas是按关键词归的类，可能有漏有错。" + UNVERIFIED)
     if not evidence:
         note = "没有视频在正文里讲到这个词：换更短、更具体的说法再试。" + note
     return {
@@ -747,6 +801,7 @@ def tool_topic_brief(conn: sqlite3.Connection, args: dict) -> dict:
         "creators": creator_list,
         "by_month": dict(sorted(timeline.items())),
         "audience_questions": questions,
+        "questions_by_area": questions_by_area,
         "note": note,
     }
 
