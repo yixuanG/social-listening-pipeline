@@ -9,12 +9,14 @@ from collections.abc import Iterable
 from contextlib import contextmanager
 from pathlib import Path
 
+from . import search
 from .models import STAGES, Comment, Creator, Transcript, Video
 
 # 2：新增ref_alias、ref_skips两张表（只加表，旧库打开时自动补上）
 # 3：relevance表新增verdict、source、prompt_hash、raw_response、status、error、updated_at七列
 #    （只加列，旧库打开时自动补上；旧记录的verdict为空，按is_relevant理解）
-SCHEMA_VERSION = 3
+# 4：新增分字段的派生搜索文本，旧库在同一事务内回填
+SCHEMA_VERSION = 4
 
 # relevance表里后加的列。旧库没有这些列，打开时逐个补上。
 RELEVANCE_ADDED_COLUMNS = {
@@ -109,6 +111,14 @@ CREATE TABLE IF NOT EXISTS relevance (
     model       TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (platform, video_id, topic)
 );
+CREATE TABLE IF NOT EXISTS search_text (
+    platform   TEXT NOT NULL,
+    video_id   TEXT NOT NULL,
+    field      TEXT NOT NULL,
+    comment_id TEXT NOT NULL DEFAULT '',
+    text       TEXT NOT NULL,
+    PRIMARY KEY (platform, video_id, field, comment_id)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS progress (
     platform   TEXT NOT NULL,
     video_id   TEXT NOT NULL,
@@ -161,6 +171,8 @@ def init(conn: sqlite3.Connection) -> None:
                 conn.execute(f"ALTER TABLE relevance ADD COLUMN {column} {definition}")
         if info["is_relevant"][3]:  # 旧库里这一列不许为空，而「没判出来」需要留空
             _rebuild_relevance(conn)
+        if current < 4:
+            search.rebuild(conn)
         conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         conn.commit()
     except BaseException:
@@ -252,6 +264,7 @@ def upsert_video(
             json.dumps(v.raw, ensure_ascii=False), run_id,
         ),
     )
+    search.index_metadata(conn, v.platform, v.video_id, v.title, v.raw)
     if run_id is not None:
         conn.execute(
             "INSERT OR IGNORE INTO run_videos (run_id, platform, video_id) VALUES (?,?,?)",
@@ -331,6 +344,8 @@ def replace_comments(
     """
     if not keep_old:
         conn.execute("DELETE FROM comments WHERE platform=? AND video_id=?", (platform, video_id))
+        conn.execute("DELETE FROM search_text WHERE platform=? AND video_id=? AND field='comment'",
+                     (platform, video_id))
     n = 0
     for c in comments:
         conn.execute(
@@ -339,6 +354,7 @@ def replace_comments(
             (platform, video_id, c.comment_id, c.text, c.likes, c.published_at,
              c.author_name, c.parent_id),
         )
+        search.index_text(conn, platform, video_id, "comment", c.text, c.comment_id)
         n += 1
     mark(conn, platform, video_id, "comments", commit=False)
     if commit:
@@ -361,6 +377,8 @@ def save_transcript(
         (t.platform, t.video_id, t.text, t.source, t.model, int(time.time())),
     )
     wrote = cur.rowcount > 0
+    if wrote:
+        search.index_text(conn, t.platform, t.video_id, "transcript", t.text)
     mark(conn, t.platform, t.video_id, "transcript", commit=False)
     if commit:
         conn.commit()

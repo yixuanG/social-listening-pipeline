@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import signal
 import sys
+from contextlib import closing
 
 from . import config as config_mod
 from . import db, export
@@ -56,6 +57,46 @@ def cmd_export(cfg: config_mod.Config, args: argparse.Namespace) -> int:
             f"主题「{topic}」：滤掉{r.dropped}条，"
             f"另有{r.unjudged}条还没判过相关性（照常导出）"
         )
+    return 0
+
+
+def cmd_preprocess(cfg: config_mod.Config, args: argparse.Namespace) -> int:
+    from . import search
+
+    with closing(_open(cfg)) as conn:
+        count = search.rebuild(conn)
+    print(f"已为{count}条视频重建搜索文本。")
+    return 0
+
+
+SEARCH_FIELDS = {"title": "标题", "caption": "平台文案", "transcript": "逐字稿", "comment": "评论"}
+
+
+def _terminal_line(text: str) -> str:
+    """不让平台文本里的换行和控制字符改写终端输出。"""
+    return " ".join("".join(c if c.isprintable() else " " for c in text).split())
+
+
+def cmd_search(cfg: config_mod.Config, args: argparse.Namespace) -> int:
+    from . import search
+    from .preprocess import normalize_text
+
+    if not normalize_text(args.query):
+        print("搜索词不能为空。", file=sys.stderr)
+        return 2
+    with closing(_open(cfg)) as conn:
+        results = search.search(conn, args.query, platform=args.platform, limit=args.limit)
+    if not results:
+        print("没有匹配的视频。")
+        return 0
+    for result in results:
+        title = _terminal_line(result.title) or "（无标题）"
+        print(f"[{result.platform}/{_terminal_line(result.video_id)}] {title}")
+        if result.url:
+            print(f"  {_terminal_line(result.url)}")
+        for hit in result.hits:
+            label = SEARCH_FIELDS[hit.field] + ("（仅话题标签）" if hit.tag_only else "")
+            print(f"  {label}：{_terminal_line(hit.snippet)}")
     return 0
 
 
@@ -364,6 +405,14 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("init", help="建库和数据目录").set_defaults(func=cmd_init)
     sub.add_parser("status", help="看库里有多少数据、各步骤还剩多少").set_defaults(func=cmd_status)
+    p = sub.add_parser("preprocess", help="用库里的原始内容重建搜索文本")
+    p.set_defaults(func=cmd_preprocess)
+
+    p = sub.add_parser("search", help="在本地资料库里按字面检索视频")
+    p.add_argument("query", help="搜索词或短语")
+    p.add_argument("--platform", choices=PLATFORMS, help="只搜指定平台")
+    p.add_argument("--limit", type=_positive_int, default=20, help="最多返回多少条视频（默认20）")
+    p.set_defaults(func=cmd_search)
 
     p = sub.add_parser("export", help="导出表格和每条视频的Markdown")
     p.add_argument("--platform", choices=PLATFORMS)

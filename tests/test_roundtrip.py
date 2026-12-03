@@ -68,13 +68,19 @@ def test_old_database_is_upgraded_and_version_bumped(tmp_path):
 
     path = tmp_path / "old.db"
     old = sqlite3.connect(path)
-    old.execute("CREATE TABLE videos (platform TEXT, video_id TEXT)")
+    old.execute("""CREATE TABLE videos (
+        platform TEXT NOT NULL, video_id TEXT NOT NULL, url TEXT NOT NULL,
+        title TEXT NOT NULL DEFAULT '', creator_id TEXT NOT NULL DEFAULT '',
+        published_at INTEGER, duration_seconds REAL, likes INTEGER, comments_count INTEGER,
+        favorites INTEGER, shares INTEGER, views INTEGER, raw_json TEXT NOT NULL DEFAULT '{}',
+        audio_path TEXT NOT NULL DEFAULT '', first_run_id INTEGER, PRIMARY KEY (platform, video_id)
+    )""")
     old.execute("PRAGMA user_version=1")
     old.commit()
     old.close()
     c = db.connect(path)
     db.init(c)
-    assert c.execute("PRAGMA user_version").fetchone()[0] == db.SCHEMA_VERSION == 3
+    assert c.execute("PRAGMA user_version").fetchone()[0] == db.SCHEMA_VERSION
     names = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     assert {"ref_alias", "ref_skips"} <= names
 

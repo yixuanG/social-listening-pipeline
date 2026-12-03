@@ -687,7 +687,7 @@ def test_version_2_database_gains_the_new_columns_and_keeps_old_rows(tmp_path):
     db.init(c)  # 再开一次也不出错
     row = db.get_relevance(c, "bilibili", "BV1", "考研数学")
     assert row["status"] == "done" and row["verdict"] == "" and row["reason"] == "旧理由"
-    assert c.execute("PRAGMA user_version").fetchone()[0] == 3
+    assert c.execute("PRAGMA user_version").fetchone()[0] == db.SCHEMA_VERSION
     # 旧库里「是否相关」不许为空；升级后必须能记下「没判出来」
     db.mark_relevance_failed(c, "bilibili", "BV2", "考研数学", "接口忙")
     assert db.get_relevance(c, "bilibili", "BV2", "考研数学")["is_relevant"] is None

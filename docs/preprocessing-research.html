@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>视频资料库预处理 · 开源方案对比</title>
+  <style>
+    :root { color-scheme: light; background: #f7f7f3; color: #202927; }
+    body { font: 16px/1.7 system-ui, sans-serif; max-width: 880px; padding: 32px 22px 56px; margin: auto; }
+    h1 { font-size: clamp(1.7rem, 5vw, 2.5rem); line-height: 1.2; margin-bottom: .45em; }
+    h2 { font-size: 1.25rem; margin-top: 2rem; }
+    a { color: #175f56; text-underline-offset: .2em; }
+    .intro { background: #e8f1ed; border-left: 4px solid #33766a; padding: 12px 16px; }
+    .comparison { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; min-width: 540px; }
+    th, td { padding: .65rem .8rem; border-bottom: 1px solid #cdd8d2; text-align: left; vertical-align: top; }
+    thead { background: #e8efeb; }
+    th[scope="row"] { width: 120px; }
+    td p { margin: 0 0 .4em; }
+    td p:last-child { margin-bottom: 0; }
+    li { margin-bottom: .6em; }
+    code { font-size: .9em; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>视频资料库预处理</h1>
+    <p>汪老师 Demo · 开源方案对比</p>
+    <p class="intro">沿用平台 ID 和 SQLite。搜索用文本从原文派生，长稿全文参与匹配，按命中位置生成摘录。优先改进字幕语言校验、来源追踪和新采字幕的时间轴留存。</p>
+
+    <h2>开源项目怎么处理</h2>
+    <div class="comparison">
+      <table>
+        <thead><tr><th scope="col">环节</th><th scope="col">开源做法</th><th scope="col">适合本项目的改进</th></tr></thead>
+        <tbody>
+          <tr>
+            <th scope="row">采集与去重</th>
+            <td><p>Scrapy 用请求指纹识别重复请求。MediaCrawler 分别存储作品、评论和创作者，可选 SQLite。</p><p><a href="https://docs.scrapy.org/en/latest/topics/request-response.html#request-fingerprints">Scrapy 请求指纹</a> · <a href="https://github.com/NanmiCoder/MediaCrawler/blob/main/docs/%E9%A1%B9%E7%9B%AE%E6%9E%B6%E6%9E%84%E6%96%87%E6%A1%A3.md">MediaCrawler 架构</a></p></td>
+            <td>沿用链接别名、平台主键与批次关联。重复跑同一批时核对视频和评论主键、批次归属及未完成的采集阶段。</td>
+          </tr>
+          <tr>
+            <th scope="row">近似重复</th>
+            <td><p>OpenRefine 提供指纹聚类和近似匹配。移除标点、排序词项会把不同顺序的文本归到一起。</p><p><a href="https://openrefine.org/docs/technical-reference/clustering-in-depth">OpenRefine 聚类方法</a></p></td>
+            <td>同视频下的同文评论保留各自的 ID。需要时在展示里折叠并显示条数。跨平台搬运可在看到实际样本后再做候选聚类，保留各自的来源、评论与指标。</td>
+          </tr>
+          <tr>
+            <th scope="row">文本清洗</th>
+            <td><p>Haystack 提供可配置的 Unicode 归一化和空白清理。OpenSearch 的 CJK 分析器先统一宽度和大小写，再生成重叠双字词元。</p><p><a href="https://docs.haystack.deepset.ai/docs/documentcleaner">Haystack DocumentCleaner</a> · <a href="https://docs.opensearch.org/latest/analyzers/language-analyzers/cjk/">OpenSearch CJK analyzer</a></p></td>
+            <td>查询词和搜索文本走同一套轻量规则。搜索字段分别保留标题、平台文案、逐字稿和评论。中文软换行可以合并，保留段落边界。需要精确高亮时，把归一化命中位置映射回原文。</td>
+          </tr>
+          <tr>
+            <th scope="row">字幕与切分</th>
+            <td><p>yt-dlp 的 B 站提取器把字幕时间轴转成 SRT。Whisper 输出带起止时间的转写段。Haystack 的分段保留来源 ID，可配置重叠。</p><p><a href="https://github.com/yt-dlp/yt-dlp/blob/master/yt_dlp/extractor/bilibili.py">yt-dlp B 站提取器</a> · <a href="https://github.com/openai/whisper/blob/main/whisper/transcribe.py">Whisper 时间段实现</a> · <a href="https://docs.haystack.deepset.ai/docs/documentsplitter">Haystack DocumentSplitter</a></p></td>
+            <td>新采时优先留存平台字幕 SRT，或保存后端实际返回的起止时间。整篇稿用于导出。以后做按段检索或秒级跳转时，从已有时间轴生成索引片段，展示仍按视频聚合。</td>
+          </tr>
+          <tr>
+            <th scope="row">关键词检索</th>
+            <td><p>SQLite FTS5 支持候选检索、加权排名和命中摘录。默认的 <code>unicode61</code> 不做中文双字切分，<code>trigram MATCH</code> 漏掉少于 3 个 Unicode 字符的查询。开源扩展 simple 提供另一条中文分词路线。</p><p><a href="https://www.sqlite.org/fts5.html#the_trigram_tokenizer">SQLite FTS5 trigram</a> · <a href="https://github.com/wangfenjin/simple">SQLite simple tokenizer</a></p></td>
+            <td>先用 <code>instr</code> 验证关键词召回和摘录。查询延迟或字段加权确有需要时，试 FTS5 加短词回退。若短词占比高且回退也慢，再评估中文分词扩展或双字索引的部署和召回成本。</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h2>本轮样本对决策的影响</h2>
+    <ul>
+      <li>50 条视频里有 20 条也出现在早期批次。现有库已把批次重合与视频身份分开。</li>
+      <li>「贵州考公」在标题里命中 1 条，加入平台正文后命中 7 条。正文提取优先于切块。</li>
+      <li>约 3.7 万字符的 B 站逐字稿可以直接命中正文深处的「申论」。对长稿生成原文摘录即可验证查询价值。</li>
+      <li>补齐字幕后，<code>instr</code> 搜「考公」命中 31 条，搜「申论」命中 25 条。同一份搜索文本用 FTS5 <code>trigram MATCH</code> 查这两个词均为 0 条。两种方法查「贵州考公」均命中 7 条。</li>
+      <li>只有评论提到关键词时，结果标明评论命中。</li>
+    </ul>
+    <p>以后评估索引时，固定一组双字词、长词、全文深处命中和仅评论命中的查询。对比视频 ID、命中字段、原文摘录与查询延迟，再决定是否替换扫描路径。 <a href="PRD.md">返回需求文档</a></p>
+  </main>
+</body>
+</html>
