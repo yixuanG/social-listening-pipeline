@@ -19,7 +19,7 @@ from typing import Any
 from . import config as config_mod
 from . import db, search
 from .models import PLATFORMS
-from .preprocess import extract_caption, normalize_text
+from .preprocess import extract_caption, normalize_text, normalize_with_offsets, tidy_whitespace
 
 SERVER_NAME = "social-listening-pipeline"
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
@@ -159,14 +159,17 @@ TOOLS: list[dict[str, Any]] = [
         "title": "打开检索面板",
         "description": (
             "打开可视化检索面板，让用户自己翻结果、看逐字稿、复制原话和出处。"
-            "用户想自己看、想浏览更多结果或要求「打开面板/界面」时用；只需要回答问题时直接用search_videos。"
-            "给了query会预先搜好。"
+            "用户想自己看、想浏览更多结果、想核对某条视频的原话，或要求「打开面板/界面」时用；"
+            "只需要回答问题时直接用search_videos。给了query会预先搜好；"
+            "再给platform和video_id会直接打开那条视频的详情，命中处高亮。"
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "query": {"type": "string", "description": "预先搜的词，可不填"},
                 "platform": _PLATFORM_PROP,
+                "video_id": {"type": "string",
+                             "description": "直接打开这条视频的详情（要同时给platform）"},
             },
             "additionalProperties": False,
         },
@@ -468,18 +471,32 @@ def tool_get_video(conn: sqlite3.Connection, args: dict) -> dict:
     return out
 
 
-def _occurrences(text: str, query: str, context: int, limit: int) -> tuple[int, list[dict]]:
-    """数出所有命中；已经完整落在上一段摘录里的命中不再单独摘一段。"""
+def _occurrences(raw: str, query: str, context: int, limit: int) -> tuple[int, list[dict]]:
+    """在统一写法后的文字里数出所有命中；摘录取回原文（保留大小写、全半角），方便原样引用。
+
+    已经完整落在上一段摘录里的命中不再单独摘一段。
+    """
+    text = normalize_text(raw)
+    mapped = normalize_with_offsets(raw)
+
+    def excerpt(start: int, end: int) -> str:
+        if mapped is None:  # 极少数映射不上的文字：退回统一写法后的摘录
+            piece = text[start:end]
+        else:
+            _, starts, ends = mapped
+            piece = tidy_whitespace(raw[starts[start]:ends[end - 1]])
+        return ("…" if start else "") + piece + ("…" if end < len(text) else "")
+
     total, hits, pos, shown_until = 0, [], text.find(query), -1
     while pos != -1:
         total += 1
         if len(hits) < limit and pos + len(query) > shown_until:
             shown_until = pos + len(query) + context
-            start, end = max(0, pos - context), pos + len(query) + context
+            start, end = max(0, pos - context), min(len(text), pos + len(query) + context)
             hits.append({
                 "position": pos,
                 "percent": round(pos * 100 / max(1, len(text))),
-                "excerpt": ("…" if start else "") + text[start:end] + ("…" if end < len(text) else ""),
+                "excerpt": excerpt(start, end),
             })
         pos = text.find(query, pos + len(query))
     return total, hits
@@ -500,7 +517,7 @@ def tool_find_in_video(conn: sqlite3.Connection, args: dict) -> dict:
     def scan(field: str, text: str, extra: dict | None = None) -> None:
         nonlocal budget
         # 摘录名额用完后仍然计数，counts给的是全部命中数
-        total, hits = _occurrences(normalize_text(text), query, context, max(budget, 0))
+        total, hits = _occurrences(text, query, context, max(budget, 0))
         if not total:
             return
         totals[FIELD_NAMES[field]] = totals.get(FIELD_NAMES[field], 0) + total
@@ -536,7 +553,7 @@ def tool_find_in_video(conn: sqlite3.Connection, args: dict) -> dict:
         "has_transcript": t is not None,
         "counts": totals,
         "hits": found,
-        "note": ("摘录是统一了全半角、大小写和空白后的文字；at_percent是在逐字稿里大约百分之几的位置。"
+        "note": ("摘录是原文（只把换行和多余空白排成一行），可以原样引用；at_percent是在逐字稿里大约百分之几的位置。"
                  + ("" if t is not None else "这条视频没有逐字稿，只查了标题、文案和评论。")),
     }
 
@@ -844,19 +861,29 @@ def tool_topic_brief(conn: sqlite3.Connection, args: dict) -> dict:
 def tool_open_workbench(conn: sqlite3.Connection, args: dict) -> dict:
     query = _str_arg(args, "query") or ""
     platform = _platform_arg(args)
+    video_id = _str_arg(args, "video_id")
+    focus = None
+    if video_id:
+        if not platform:
+            raise ToolError("给了video_id就要同时给platform")
+        row = _get_video_row(conn, {"platform": platform, "video_id": video_id})
+        focus = {"platform": platform, "video_id": video_id, "title": _short(row["title"])}
+        platform = None  # 打开某条视频时，结果列表不限平台
     search_result = None
     if normalize_text(query).strip():
         search_args = {"query": query, "limit": WORKBENCH_FIRST_PAGE}
         if platform:
             search_args["platform"] = platform
         search_result = tool_search_videos(conn, search_args)
-    return {"query": query, "platform": platform, "search": search_result}
+    return {"query": query, "platform": platform, "search": search_result, "focus": focus}
 
 
 def _workbench_summary(value: dict) -> str:
     """给助手看的简短文字：首屏结果已经在面板里，不必把整份结果塞进对话。"""
     found = value.get("search")
     head = "已打开检索面板。"
+    if value.get("focus"):
+        head += f"打开的是《{value['focus']['title']}》的详情。"
     if found:
         head += (f"「{found['query']}」命中{found['matched_videos']}条视频，"
                  f"其中{found['evidence_videos']}条是正文证据。")

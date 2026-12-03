@@ -74,7 +74,7 @@ export function AppShell() {
   }, []);
 
   const applyWorkbench = useCallback(
-    (init: WorkbenchStart) => {
+    async (init: WorkbenchStart) => {
       setInput(init.query);
       const p = (init.platform as Platform | null | undefined) ?? null;
       setPlatform(p);
@@ -86,8 +86,17 @@ export function AppShell() {
         setError("");
         setLoading(false);
         setData(init.search);
-      } else {
-        runSearch(init.query, p);
+      } else if (init.query.trim()) {
+        await runSearch(init.query, p);
+      }
+      if (init.focus) {
+        // 助手让面板直接打开某条视频（比如核对选题卡里引用的原话）
+        const f = init.focus;
+        const hit = init.search?.results.find((r) => r.platform === f.platform && r.video_id === f.video_id);
+        setQuery(init.query.trim());
+        setSelected(
+          hit ?? ({ platform: f.platform as Platform, video_id: f.video_id, title: f.title ?? "" } as SearchResultItem),
+        );
       }
     },
     [runSearch],
@@ -101,7 +110,7 @@ export function AppShell() {
       if (s.height) setHeight(s.height);
       setMode(s.mode);
       callTool<Overview>("library_overview", {}).then(setOverview, (e: Error) => setError(e.message));
-      if (s.initial?.query) applyWorkbench(s.initial);
+      if (s.initial?.query || s.initial?.focus) applyWorkbench(s.initial);
     });
   }, [applyWorkbench]);
 

@@ -20,6 +20,8 @@ export interface WorkbenchStart {
   query: string;
   platform?: string | null;
   search?: SearchResponse | null;
+  /** 直接打开这条视频的详情 */
+  focus?: { platform: string; video_id: string; title?: string } | null;
 }
 
 export interface Startup {
@@ -58,9 +60,13 @@ function unwrap<T>(result: ToolResult): T {
 }
 
 function inputToStart(args: unknown): WorkbenchStart | null {
-  const a = (args ?? {}) as { query?: unknown; platform?: unknown };
-  if (typeof a.query !== "string" || !a.query.trim()) return null;
-  return { query: a.query, platform: typeof a.platform === "string" ? a.platform : null };
+  const a = (args ?? {}) as { query?: unknown; platform?: unknown; video_id?: unknown };
+  const query = typeof a.query === "string" ? a.query : "";
+  const platform = typeof a.platform === "string" ? a.platform : null;
+  const focus =
+    platform && typeof a.video_id === "string" && a.video_id ? { platform, video_id: a.video_id } : null;
+  if (!query.trim() && !focus) return null;
+  return { query, platform: focus ? null : platform, focus };
 }
 
 let startPromise: Promise<Startup> | null = null;
@@ -107,7 +113,7 @@ async function doStart(
     } catch {
       value = null; // 解析不了就保留参数里的搜索词
     }
-    const merged = value?.query ? value : fromInput;
+    const merged = value?.query || value?.focus ? value : fromInput;
     if (!settled) {
       settled = true;
       resolveFirst(merged);

@@ -9,7 +9,7 @@
 | 库、统一数据格式、预处理、检索、导出、断点续采 | 已完成 |
 | 接入WorkBuddy等AI助手（MCP，只读） | 已完成 |
 | 检索界面（浏览器和WorkBuddy面板，只读） | 已完成 |
-| WorkBuddy选题助手（抖音口播） | 已完成，待在WorkBuddy里试用 |
+| WorkBuddy选题助手（抖音口播） | 已完成；用WorkBuddy的模型模拟走通了完整动线，待在WorkBuddy里实际试用 |
 | B站 | 单条视频的信息、热评、音频已实测跑通；博主全部投稿、关键词搜索、字幕已写好，需要登录信息，待实测 |
 | 语音转文字 | 本机模型已实测跑通（9分钟音频约70秒，M1 Pro） |
 | 主题相关性筛选 | 已实测跑通（规则+任意OpenAI兼容的大模型接口） |
@@ -137,7 +137,9 @@ uv run cpipe mcp --config /path/to/config.toml --print-config   # 指定另一�
 cp -R integrations/workbuddy/douyin-topic-assistant ~/.workbuddy/skills/
 ```
 
-新开一个对话就能用。
+新开一个对话就能用。完整的演示步骤（从「最近做什么」到脚本大纲、核对原话、整理成文档）见[docs/选题助手演示.md](docs/选题助手演示.md)。
+
+不开WorkBuddy也能先试：`scripts/try_skill.py`用同一份技能和同一组工具，跟配置里`[llm]`的模型走一段多轮对话，把每一轮调了哪些工具、怎么回答的写成一份记录，用法见那份演示文档。
 
 ### 语音转文字
 

@@ -8,7 +8,7 @@ import pytest
 
 from social_listening_pipeline import db
 from social_listening_pipeline.mcp_server import TOOLS, Server, serve
-from social_listening_pipeline.models import Comment, Video
+from social_listening_pipeline.models import Comment, Transcript, Video
 
 # 2026-01-13 12:00 北京时间
 PUBLISHED = 1768276800
@@ -389,7 +389,7 @@ def test_open_workbench_returns_first_page_and_short_text(library):
     assert "检索面板" in text and "results" not in text
     assert result["_meta"]["ui"]["resourceUri"] == "ui://social-listening/workbench"
     empty = library.call_tool("open_workbench", {})["structuredContent"]
-    assert empty == {"query": "", "platform": None, "search": None}
+    assert empty == {"query": "", "platform": None, "search": None, "focus": None}
 
 
 def test_workbench_tool_and_resource_are_linked(library):
@@ -557,3 +557,26 @@ def test_topic_brief_opening_truncated_and_bounds(library):
     for args, expected in [({"top_videos": 0}, "top_videos"), ({"questions": 51}, "questions"),
                            ({"max_minutes": 0}, "max_minutes")]:
         assert expected in error_text(library, "topic_brief", {"query": "贵州省考", **args})
+
+
+def test_open_workbench_can_focus_one_video(library):
+    result = library.call_tool("open_workbench", {"query": "申论", "platform": "bilibili",
+                                                   "video_id": "BV1"})
+    value = result["structuredContent"]
+    assert value["focus"]["video_id"] == "BV1" and value["platform"] is None
+    assert "详情" in result["content"][0]["text"]
+    assert "platform" in error_text(library, "open_workbench", {"video_id": "BV1"})
+    assert "库里没有" in error_text(library, "open_workbench",
+                                    {"platform": "bilibili", "video_id": "nope"})
+
+
+def test_find_in_video_quotes_original_text(library, conn):
+    db.upsert_video(conn, Video("douyin", "d5", "https://d/d5", "申论复盘2024贵州申论B卷，第三题"))
+    db.save_transcript(conn, Transcript("douyin", "d5", "大家好\n今天讲贵州\n申论B卷的第三题。",
+                                        "local", "m"))
+    conn.commit()
+    out = call(library, "find_in_video", {"platform": "douyin", "video_id": "d5",
+                                          "query": "申论b卷", "context_chars": 20})
+    excerpts = {h["source"]: h["excerpt"] for h in out["hits"]}
+    assert excerpts["标题"] == "申论复盘2024贵州申论B卷，第三题"  # 大写B、全角逗号照原样
+    assert excerpts["逐字稿"] == "大家好今天讲贵州申论B卷的第三题。"
