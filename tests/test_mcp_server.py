@@ -130,6 +130,13 @@ def test_find_in_video_respects_max_hits(library):
     assert len(out["hits"]) == 2 and out["counts"]["逐字稿"] == 2000
 
 
+def test_find_in_video_counts_comments_after_excerpts_run_out(library):
+    out = call(library, "find_in_video", {"platform": "bilibili", "video_id": "BV1",
+                                          "query": "进面", "max_hits": 1})
+    assert [h["source"] for h in out["hits"]] == ["逐字稿"]
+    assert out["counts"] == {"逐字稿": 1, "评论": 1}
+
+
 def test_list_videos_filters(library, conn):
     run = db.start_run(conn, "bilibili", topic="贵州考公")
     db.link_run(conn, run, "bilibili", "BV1")
@@ -158,6 +165,10 @@ def test_overview(library):
     ("get_video", {"platform": "bilibili", "video_id": "nope"}, "库里没有"),
     ("get_video", {"platform": "bilibili"}, "缺少参数video_id"),
     ("list_videos", {"has_transcript": "yes"}, "true或false"),
+    ("list_videos", {"offset": 2**70}, "offset"),
+    ("list_videos", {"run_id": True}, "要是整数"),
+    ("get_video", {"platform": "bilibili", "video_id": "BV1", "transcript_offset": -1},
+     "transcript_offset"),
 ])
 def test_bad_arguments_come_back_as_tool_errors(library, name, args, expected):
     assert expected in error_text(library, name, args)

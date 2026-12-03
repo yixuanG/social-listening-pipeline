@@ -207,12 +207,15 @@ def _str_arg(args: dict, key: str, required: bool = False) -> str | None:
     return value
 
 
-def _int_arg(args: dict, key: str, default: int, low: int, high: int | None = None) -> int:
+_INT_CEILING = 10**9  # 再大的编号和位置都用不到；也避免超出SQLite整数范围
+
+
+def _int_arg(args: dict, key: str, default: int, low: int, high: int = _INT_CEILING) -> int:
     value = args.get(key, default)
     if isinstance(value, bool) or not isinstance(value, int):
         raise ToolError(f"参数{key}要是整数")
-    if value < low or (high is not None and value > high):
-        raise ToolError(f"参数{key}要在{low}到{high}之间" if high is not None else f"{key}不能小于{low}")
+    if not low <= value <= high:
+        raise ToolError(f"参数{key}要在{low}到{high}之间")
     return value
 
 
@@ -422,7 +425,8 @@ def tool_find_in_video(conn: sqlite3.Connection, args: dict) -> dict:
 
     def scan(field: str, text: str, extra: dict | None = None) -> None:
         nonlocal budget
-        total, hits = _occurrences(normalize_text(text), query, context, budget)
+        # 摘录名额用完后仍然计数，counts给的是全部命中数
+        total, hits = _occurrences(normalize_text(text), query, context, max(budget, 0))
         if not total:
             return
         totals[FIELD_NAMES[field]] = totals.get(FIELD_NAMES[field], 0) + total
@@ -439,15 +443,13 @@ def tool_find_in_video(conn: sqlite3.Connection, args: dict) -> dict:
     t = conn.execute(
         "SELECT text FROM transcripts WHERE platform=? AND video_id=?", (platform, video_id)
     ).fetchone()
-    if t is not None and budget > 0:
+    if t is not None:
         scan("transcript", t["text"])
     for c in conn.execute(
         """SELECT author_name, text, likes FROM comments WHERE platform=? AND video_id=?
            ORDER BY likes IS NULL, likes DESC, comment_id""",
         (platform, video_id),
     ):
-        if budget <= 0:
-            break
         scan("comment", c["text"], {"author": c["author_name"], "likes": c["likes"]})
     return {
         "platform": platform,
