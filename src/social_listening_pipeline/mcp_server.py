@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import re
 import sqlite3
 import sys
 import tomllib
@@ -43,7 +44,8 @@ INSTRUCTIONS = f"""这是一个本地短视频资料库（B站、抖音、小红
 3. 要引用原话时，用find_in_video取这条视频里所有命中处的上下文，或用get_video读整篇逐字稿和评论。
 4. 回答时给出处：视频标题、平台、博主、发布日期和链接。{UNVERIFIED}
 5. 想知道库里有什么，用library_overview；按平台、批次、博主浏览用list_videos。
-6. 用户想自己翻看结果、看整篇逐字稿时，用open_workbench打开检索面板（可以带上搜索词）。"""
+6. 用户想自己翻看结果、看整篇逐字稿时，用open_workbench打开检索面板（可以带上搜索词）。
+7. 做选题、同行盘点、想标题和开头时，先用topic_brief拿到一个话题的全貌（谁做过、哪些数据好、开头怎么说、观众在评论里问什么），再按需读具体视频。"""
 
 _PLATFORM_PROP = {
     "type": "string",
@@ -170,6 +172,30 @@ TOOLS: list[dict[str, Any]] = [
         },
         "annotations": _READ_ONLY,
         "_meta": UI_TOOL_META,
+    },
+    {
+        "name": "topic_brief",
+        "title": "话题全貌（做选题用）",
+        "description": (
+            "一次拿到一个话题在库里的全貌，给选题、同行盘点、标题和开头参考用："
+            "讲到这个词的视频按点赞排序（含博主、日期、时长、逐字稿开头一段）、做过这个话题的博主、"
+            "按月份的发布数量、这些视频评论区里观众提的问题（按点赞排序）。全部由程序统计，带出处。"
+            "只认字面，换几个具体说法分别调用效果更好。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "话题词，按字面匹配，例如「进面」「申论」"},
+                "platform": _PLATFORM_PROP,
+                "top_videos": {"type": "integer", "minimum": 1, "maximum": 30, "default": 10,
+                               "description": "列出多少条点赞最高的视频"},
+                "questions": {"type": "integer", "minimum": 0, "maximum": 50, "default": 15,
+                              "description": "列出多少条观众提问"},
+            },
+            "required": ["query"],
+            "additionalProperties": False,
+        },
+        "annotations": _READ_ONLY,
     },
     {
         "name": "library_overview",
@@ -605,6 +631,126 @@ def tool_library_overview(conn: sqlite3.Connection, args: dict, library: str = "
     }
 
 
+# 评论里像在提问的：问号，或者常见的提问说法
+_QUESTION = re.compile(
+    r"[?？]|怎么|如何|吗|能不能|可不可以|有没有|求问|请问|哪个|哪些|多少|是不是|要不要|该不该|咋"
+)
+_OPENING_CHARS = 120
+
+
+def _opening(text: str | None) -> str | None:
+    """逐字稿开头一段（口播的前十几秒），空白压成一个空格。"""
+    if not text:
+        return None
+    line = " ".join(text.split())
+    return line[:_OPENING_CHARS] + ("…" if len(line) > _OPENING_CHARS else "")
+
+
+def tool_topic_brief(conn: sqlite3.Connection, args: dict) -> dict:
+    query = _str_arg(args, "query", required=True)
+    platform = _platform_arg(args)
+    top_n = _int_arg(args, "top_videos", 10, 1, 30)
+    question_n = _int_arg(args, "questions", 15, 0, 50)
+    if not normalize_text(query).strip():
+        raise ToolError("话题词不能为空")
+    matched = search.search(conn, query, platform=platform, limit=1_000_000)
+    evidence = [r for r in matched if _is_evidence(r)]
+    rows: dict[tuple[str, str], sqlite3.Row] = {}
+    for r in evidence:
+        row = conn.execute(
+            """SELECT v.platform, v.video_id, v.title, v.url, v.published_at, v.duration_seconds,
+                      v.likes, v.comments_count, v.favorites, v.shares,
+                      COALESCE(c.name, '') AS creator, t.text AS transcript
+               FROM videos v
+               LEFT JOIN creators c ON c.platform=v.platform AND c.creator_id=v.creator_id
+               LEFT JOIN transcripts t ON t.platform=v.platform AND t.video_id=v.video_id
+               WHERE v.platform=? AND v.video_id=?""",
+            (r.platform, r.video_id),
+        ).fetchone()
+        if row is not None:
+            rows[(r.platform, r.video_id)] = row
+    sources = {(r.platform, r.video_id): [FIELD_NAMES.get(h.field, h.field) for h in r.hits
+                                          if not h.tag_only] for r in evidence}
+
+    ranked = sorted(rows.values(), key=lambda v: (v["likes"] is None, -(v["likes"] or 0)))
+    top = [{
+        "platform_name": PLATFORM_NAMES.get(v["platform"], v["platform"]),
+        "platform": v["platform"],
+        "video_id": v["video_id"],
+        "title": _short(v["title"]),
+        "url": v["url"],
+        "creator": v["creator"],
+        "published": _date(v["published_at"]),
+        "duration_seconds": v["duration_seconds"],
+        "likes": v["likes"],
+        "comments_count": v["comments_count"],
+        "favorites": v["favorites"],
+        "shares": v["shares"],
+        "matched_in": sources.get((v["platform"], v["video_id"]), []),
+        "opening": _opening(v["transcript"]),
+    } for v in ranked[:top_n]]
+
+    creators: dict[tuple[str, str], dict] = {}
+    for v in rows.values():
+        key = (v["platform"], v["creator"] or "（未知博主）")
+        c = creators.setdefault(key, {
+            "platform_name": PLATFORM_NAMES.get(v["platform"], v["platform"]),
+            "creator": key[1], "videos": 0, "best_likes": None, "best_title": "", "best_url": "",
+        })
+        c["videos"] += 1
+        if v["likes"] is not None and (c["best_likes"] is None or v["likes"] > c["best_likes"]):
+            c["best_likes"], c["best_title"], c["best_url"] = v["likes"], _short(v["title"]), v["url"]
+    creator_list = sorted(creators.values(),
+                          key=lambda c: (-c["videos"], -(c["best_likes"] or 0)))[:15]
+
+    timeline: dict[str, int] = {}
+    for v in rows.values():
+        month = (_date(v["published_at"]) or "")[:7] or "日期不详"
+        timeline[month] = timeline.get(month, 0) + 1
+
+    questions: list[dict] = []
+    if question_n and rows:
+        seen: set[str] = set()
+        candidates = []
+        for (plat, vid), v in rows.items():
+            for c in conn.execute(
+                "SELECT text, likes FROM comments WHERE platform=? AND video_id=?", (plat, vid)
+            ):
+                text = " ".join(c["text"].split())
+                key = normalize_text(text)
+                if not 6 <= len(text) <= 200 or not _QUESTION.search(text) or key in seen:
+                    continue
+                seen.add(key)
+                candidates.append((c["likes"], text, v))
+        candidates.sort(key=lambda x: (x[0] is None, -(x[0] or 0)))
+        questions = [{
+            "question": text, "likes": likes,
+            "under_video": _short(v["title"], 40), "url": v["url"],
+            "platform_name": PLATFORM_NAMES.get(v["platform"], v["platform"]),
+        } for likes, text, v in candidates[:question_n]]
+
+    by_platform: dict[str, int] = {}
+    for v in rows.values():
+        name = PLATFORM_NAMES.get(v["platform"], v["platform"])
+        by_platform[name] = by_platform.get(name, 0) + 1
+    note = ("视频只算标题、文案或逐字稿里讲到这个词的；只在话题标签或评论里出现的不算。"
+            "点赞数只在同一平台内可比，平台没给的留空。观众提问是按问号和「怎么」「有没有」等说法挑出来的，"
+            "不是全部评论。" + UNVERIFIED)
+    if not evidence:
+        note = "没有视频在正文里讲到这个词：换更短、更具体的说法再试。" + note
+    return {
+        "query": query,
+        "evidence_videos": len(rows),
+        "lead_only_videos": len(matched) - len(evidence),
+        "by_platform": by_platform,
+        "top_videos": top,
+        "creators": creator_list,
+        "by_month": dict(sorted(timeline.items())),
+        "audience_questions": questions,
+        "note": note,
+    }
+
+
 def tool_open_workbench(conn: sqlite3.Connection, args: dict) -> dict:
     query = _str_arg(args, "query") or ""
     platform = _platform_arg(args)
@@ -630,6 +776,7 @@ def _workbench_summary(value: dict) -> str:
 _ALLOWED_ARGS = {t["name"]: set(t["inputSchema"]["properties"]) for t in TOOLS}
 
 HANDLERS = {
+    "topic_brief": tool_topic_brief,
     "search_videos": tool_search_videos,
     "get_video": tool_get_video,
     "find_in_video": tool_find_in_video,

@@ -8,7 +8,7 @@ import pytest
 
 from social_listening_pipeline import db
 from social_listening_pipeline.mcp_server import TOOLS, Server, serve
-from social_listening_pipeline.models import Comment
+from social_listening_pipeline.models import Comment, Video
 
 # 2026-01-13 12:00 北京时间
 PUBLISHED = 1768276800
@@ -438,3 +438,48 @@ def test_missing_page_is_a_protocol_error(library, monkeypatch):
     reply = rpc(library, {"jsonrpc": "2.0", "id": 1, "method": "resources/read",
                           "params": {"uri": mcp_server.UI_URI}})
     assert reply["error"]["code"] == -32603 and "构建" in reply["error"]["message"]
+
+
+def test_topic_brief_ranks_evidence_and_collects_questions(library, conn):
+    db.upsert_video(conn, Video("douyin", "d2", "https://d/d2", "贵州省考怎么选岗", likes=900,
+                                published_at=PUBLISHED))
+    db.replace_comments(conn, "douyin", "d2", [
+        Comment("douyin", "d2", "q1", "230分能进面吗？", likes=40),
+        Comment("douyin", "d2", "q2", "230分能进面吗?", likes=3),   # 同一个问题，只留一条
+        Comment("douyin", "d2", "q3", "说得好", likes=99),          # 不是提问
+        Comment("douyin", "d2", "q4", "咋办", likes=1),             # 太短
+    ])
+    conn.commit()
+    out = call(library, "topic_brief", {"query": "贵州省考"})
+    # 只在话题标签里出现的小红书笔记不算正文证据
+    assert out["evidence_videos"] == 2 and out["lead_only_videos"] == 1
+    assert [v["video_id"] for v in out["top_videos"]] == ["d2", "BV1"]
+    assert out["top_videos"][1]["opening"].startswith("开场寒暄")
+    assert out["top_videos"][0]["opening"] is None  # 没有逐字稿
+    assert [q["question"] for q in out["audience_questions"]] == ["230分能进面吗？"]
+    assert out["audience_questions"][0]["likes"] == 40
+    assert {c["creator"] for c in out["creators"]} == {"贵州公考", "（未知博主）"}
+    assert out["by_month"] == {"2026-01": 2}
+    assert out["by_platform"] == {"B站": 1, "抖音": 1}
+
+
+def test_topic_brief_limits_and_empty(library):
+    out = call(library, "topic_brief", {"query": "贵州省考", "top_videos": 1, "questions": 0})
+    assert len(out["top_videos"]) == 1 and out["audience_questions"] == []
+    none = call(library, "topic_brief", {"query": "不存在的词"})
+    assert none["evidence_videos"] == 0 and "换更短" in none["note"]
+    assert "不能为空" in error_text(library, "topic_brief", {"query": "  "})
+
+
+def test_skill_only_mentions_tools_that_exist():
+    import re
+    from pathlib import Path
+
+    skill = (Path(__file__).parent.parent / "integrations" / "workbuddy"
+             / "douyin-topic-assistant" / "SKILL.md").read_text(encoding="utf-8")
+    names = {t["name"] for t in TOOLS}
+    mentioned = set(re.findall(r"`([a-z_]+)`", skill)) & {
+        n for n in re.findall(r"`([a-z_]+)`", skill) if "_" in n
+    }
+    fields = {"top_videos", "audience_questions", "by_month"}  # topic_brief返回的字段
+    assert mentioned - fields <= names, mentioned - fields - names
