@@ -485,9 +485,22 @@ def main(argv: list[str] | None = None) -> int:
                    help="不启动服务，打印一段可以填进WorkBuddy的mcp.json的配置")
     p.set_defaults(func=None)
 
+    p = sub.add_parser("ui", help="在浏览器里打开检索界面（只读，只在本机能访问）")
+    p.add_argument("--config", help="配置文件路径；不填时和其他命令一样找默认配置")
+    p.add_argument("--port", type=_positive_int, default=8765, help="端口，默认8765")
+    p.add_argument("--no-open", action="store_true", help="不自动打开浏览器")
+    p.set_defaults(func=None)
+
     args = parser.parse_args(argv)
     if args.command == "mcp":
         return cmd_mcp(args)
+    if args.command == "ui":
+        from pathlib import Path
+
+        from . import ui_server
+
+        path = Path(args.config).expanduser() if args.config else config_mod.config_path()
+        return ui_server.serve(path, args.port, open_browser=not args.no_open)
     try:
         cfg = config_mod.load()
     except config_mod.ConfigError as e:

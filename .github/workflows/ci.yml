@@ -18,3 +18,20 @@ jobs:
         run: uv run pytest
       - name: 有没有误带数据或登录信息
         run: uv run python scripts/check_no_data.py
+
+  ui:
+    # 界面文件是从web/构建出来再提交的。改了web/却忘了重新构建，这里会失败
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.22.3
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+        working-directory: web
+      - run: npm run build
+        working-directory: web
+      - name: 提交的界面文件和源码一致
+        run: git diff --exit-code -- src/social_listening_pipeline/ui/index.html || (echo "请在web/目录运行 npm run build，把重新构建的 ui/index.html 一起提交" && exit 1)
