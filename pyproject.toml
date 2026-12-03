@@ -34,6 +34,8 @@ select = ["E", "F", "I", "B", "UP"]
 [tool.ruff.lint.per-file-ignores]
 # 提示词是给大模型看的整段文字，不为了行宽去拆
 "src/social_listening_pipeline/relevance/llm.py" = ["E501"]
+# 工具说明和使用指引也是给AI助手看的整段文字
+"src/social_listening_pipeline/mcp_server.py" = ["E501"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
