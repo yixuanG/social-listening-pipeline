@@ -4,8 +4,8 @@
 不联网、不碰任何账号。使用者的原文件只读不改、不删。
 
 文件夹里可以放一份manifest.csv补充信息（列都可以不写，只有file必填）：
-file, video_id, url, title, creator, creator_id, published_at, likes, comments_count,
-favorites, shares
+file, video_id, url, title, caption（或description）, creator, creator_id, published_at,
+likes, comments_count, favorites, shares
 """
 
 from __future__ import annotations
