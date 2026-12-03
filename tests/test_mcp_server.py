@@ -493,6 +493,12 @@ def test_skill_only_mentions_tools_and_fields_that_exist(library):
     ("230分能进面吗", ["选岗和考情"]),
     ("要是能上岸你怎么不考", []),
     ("结构化面试怎么答", ["面试"]),
+    ("资料分析一篇做几分钟", ["行测·资料分析"]),     # 几分钟不是分数
+    ("今年招录计划出了吗", ["选岗和考情"]),          # 招录计划不是备考计划
+    ("进面概率大吗", ["选岗和考情"]),                # 概率不一定是数量关系
+    ("华图和贵鲸报班选哪个", ["选岗和考情"]),
+    ("概括一下考情", []),
+    ("数资怎么提速", ["行测·数量关系", "行测·资料分析", "备考规划"]),
 ])
 def test_exam_areas(text, areas):
     from social_listening_pipeline.mcp_server import exam_areas
@@ -580,3 +586,37 @@ def test_find_in_video_quotes_original_text(library, conn):
     excerpts = {h["source"]: h["excerpt"] for h in out["hits"]}
     assert excerpts["标题"] == "申论复盘2024贵州申论B卷，第三题"  # 大写B、全角逗号照原样
     assert excerpts["逐字稿"] == "大家好今天讲贵州申论B卷的第三题。"
+
+
+def test_short_douyin_compilation_titles_are_kept(library, conn):
+    db.upsert_video(conn, Video("douyin", "d6", "https://d/d6", "贵州省考高频易错成语合集",
+                                likes=500, duration_seconds=90))
+    db.upsert_video(conn, Video("bilibili", "BV7", "https://b/BV7", "贵州省考系统课",
+                                likes=900, duration_seconds=60))
+    conn.commit()
+    ids = [v["video_id"] for v in
+           call(library, "topic_brief", {"query": "贵州省考", "max_minutes": 5})["top_videos"]]
+    assert "d6" in ids and "BV7" not in ids
+
+
+def test_topic_brief_says_when_duration_filter_removed_everything(library, conn):
+    db.upsert_video(conn, Video("bilibili", "BV1", "https://b/BV1", "一个视频讲清楚贵州省考",
+                                duration_seconds=3600))
+    conn.commit()
+    out = call(library, "topic_brief", {"query": "贵州省考", "max_minutes": 5})
+    assert out["evidence_videos"] == 0 and "被max_minutes筛掉" in out["note"]
+
+
+def test_find_in_video_falls_back_when_offsets_cannot_map(library, conn):
+    db.upsert_video(conn, Video("douyin", "d7", "https://d/d7", "cafe\u0301申论讲解"))
+    conn.commit()
+    out = call(library, "find_in_video", {"platform": "douyin", "video_id": "d7",
+                                          "query": "申论"})
+    assert out["counts"] == {"标题": 1} and "申论" in out["hits"][0]["excerpt"]
+
+
+def test_open_workbench_focus_without_query(library):
+    value = library.call_tool("open_workbench", {"platform": "bilibili",
+                                                  "video_id": "BV1"})["structuredContent"]
+    assert value["query"] == "" and value["search"] is None
+    assert value["focus"]["video_id"] == "BV1"

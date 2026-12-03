@@ -81,3 +81,93 @@ def test_reports_missing_llm_config(library, tmp_path, monkeypatch):
     code = module.main(["--config", str(library.library.config_path),
                         "--out", str(tmp_path / "x.md"), "--say", "你好"])
     assert code == 2
+
+
+def scripted_llm(replies):
+    """按顺序回放事先写好的回复；回放完了就一直回同一句话。"""
+    seen: list[dict] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            seen.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            reply = replies[min(len(seen) - 1, len(replies) - 1)]
+            if reply == "drop":  # 模拟连接中途断开
+                self.close_connection = True
+                return
+            data = json.dumps({"choices": [{"message": reply}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    return httpd, f"http://127.0.0.1:{httpd.server_address[1]}/v1", seen
+
+
+def tool_call(name, arguments):
+    return {"role": "assistant", "content": None, "tool_calls": [
+        {"id": "c", "type": "function", "function": {"name": name, "arguments": arguments}}]}
+
+
+def with_llm(library, base_url):
+    config = library.library.config_path
+    config.write_text(config.read_text(encoding="utf-8")
+                      + f'\n[llm]\nbase_url = "{base_url}"\nmodel = "fake"\n', encoding="utf-8")
+    return config
+
+
+def test_bad_arguments_and_unknown_tools_go_back_to_the_model(library, tmp_path):
+    httpd, url, seen = scripted_llm([
+        tool_call("list_videos", "[]"),
+        tool_call("list_videos", "{not json"),
+        tool_call("drop_table", "{}"),
+        {"role": "assistant", "content": "好的"},
+    ])
+    try:
+        out = tmp_path / "log.md"
+        code = load_script().main(["--config", str(with_llm(library, url)),
+                                   "--out", str(out), "--say", "试试"])
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+    assert code == 0
+    tool_msgs = [m for m in seen[-1]["messages"] if m["role"] == "tool"]
+    assert "JSON对象" in tool_msgs[0]["content"] and "JSON对象" in tool_msgs[1]["content"]
+    assert "没有工具drop_table" in tool_msgs[2]["content"]
+    log = out.read_text(encoding="utf-8")
+    assert "`{not json`" in log and log.count("（出错）") == 3
+
+
+def test_network_failure_keeps_earlier_log(library, tmp_path):
+    httpd, url, _ = scripted_llm([{"role": "assistant", "content": "第一轮答完"}, "drop"])
+    try:
+        out = tmp_path / "log.md"
+        code = load_script().main(["--config", str(with_llm(library, url)), "--out", str(out),
+                                   "--say", "一", "--say", "二"])
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+    assert code == 1
+    log = out.read_text(encoding="utf-8")
+    assert "第一轮答完" in log and "调模型失败" in log
+
+
+def test_too_many_tool_calls_stops_remaining_turns(library, tmp_path):
+    httpd, url, seen = scripted_llm([tool_call("library_overview", "{}")])
+    try:
+        out = tmp_path / "log.md"
+        module = load_script()
+        code = module.main(["--config", str(with_llm(library, url)), "--out", str(out),
+                            "--say", "一", "--say", "二"])
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+    assert code == 0
+    log = out.read_text(encoding="utf-8")
+    assert "连续调用工具太多次" in log and "## 第2轮" not in log
+    assert len(seen) == module.MAX_TOOL_ROUNDS

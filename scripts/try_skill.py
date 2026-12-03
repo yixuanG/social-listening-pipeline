@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import sys
 import time
@@ -53,6 +54,10 @@ def chat(llm: config_mod.LLM, model: str, messages: list[dict], tools: list[dict
         return json.load(resp)["choices"][0]["message"]
 
 
+def _error(text: str) -> dict:
+    return {"isError": True, "content": [{"type": "text", "text": text}]}
+
+
 def run(args: argparse.Namespace) -> int:
     config_path = Path(args.config).expanduser() if args.config else config_mod.config_path()
     llm = config_mod.load(config_path).llm
@@ -80,7 +85,8 @@ def run(args: argparse.Namespace) -> int:
         for _ in range(MAX_TOOL_ROUNDS):
             try:
                 reply = chat(llm, model, messages, tools)
-            except (urllib.error.URLError, TimeoutError, KeyError, ValueError) as e:
+            except (urllib.error.URLError, http.client.HTTPException, OSError,
+                    KeyError, IndexError, TypeError, ValueError) as e:
                 log.append(f"\n**出错：** 调模型失败：{e}\n")
                 print(f"调模型失败：{e}", file=sys.stderr)
                 Path(args.out).write_text("".join(log), encoding="utf-8")
@@ -92,23 +98,31 @@ def run(args: argparse.Namespace) -> int:
                 break
             for call in calls:
                 name = call["function"]["name"]
+                raw_args = call["function"].get("arguments") or "{}"
                 try:
-                    call_args = json.loads(call["function"].get("arguments") or "{}")
+                    call_args = json.loads(raw_args)
                 except ValueError:
-                    call_args = {}
-                try:
-                    result = server.call_tool(name, call_args)
-                except LookupError:
-                    result = {"isError": True,
-                              "content": [{"type": "text", "text": f"没有工具{name}"}]}
+                    call_args = None
+                if not isinstance(call_args, dict):
+                    # 不替模型猜参数：告诉它错在哪，让它重来
+                    result = _error(f"参数要是一个JSON对象，收到的是：{raw_args[:200]}")
+                    call_args = raw_args
+                else:
+                    try:
+                        result = server.call_tool(name, call_args)
+                    except LookupError:
+                        result = _error(f"没有工具{name}")
                 text = result["content"][0]["text"]
                 flag = "（出错）" if result.get("isError") else ""
-                log.append(f"\n- 调用`{name}`{flag} `{json.dumps(call_args, ensure_ascii=False)}`"
+                shown = call_args if isinstance(call_args, str) else json.dumps(
+                    call_args, ensure_ascii=False)
+                log.append(f"\n- 调用`{name}`{flag} `{shown}`"
                            f"\n  > {text[:RESULT_PREVIEW].replace(chr(10), ' ')}"
                            f"{'…' if len(text) > RESULT_PREVIEW else ''}\n")
                 messages.append({"role": "tool", "tool_call_id": call["id"], "content": text})
         else:
-            log.append("\n**停下：** 连续调用工具太多次，没有给出回答。\n")
+            log.append("\n**停下：** 连续调用工具太多次，没有给出回答。后面几轮不再进行。\n")
+            break
     Path(args.out).write_text("".join(log), encoding="utf-8")
     print(f"记录已写到 {args.out}", file=sys.stderr)
     return 0

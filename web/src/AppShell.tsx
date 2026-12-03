@@ -78,9 +78,10 @@ export function AppShell() {
       setInput(init.query);
       const p = (init.platform as Platform | null | undefined) ?? null;
       setPlatform(p);
+      let id: number;
       if (init.search) {
         // 助手打开面板时已经搜过，直接显示，不再请求一次
-        searchId.current += 1;
+        id = ++searchId.current;
         setQuery(init.query);
         setSelected(null);
         setError("");
@@ -88,7 +89,17 @@ export function AppShell() {
         setData(init.search);
       } else if (init.query.trim()) {
         await runSearch(init.query, p);
+        id = searchId.current;
+      } else {
+        // 只让打开某条视频、没给搜索词：清掉上一次的结果，免得左边还是旧列表
+        id = ++searchId.current;
+        setQuery("");
+        setError("");
+        setLoading(false);
+        setData(null);
       }
+      // 等搜索的这段时间里用户又搜了别的，或者助手又打开了别的：不再改当前视图
+      if (id !== searchId.current) return;
       if (init.focus) {
         // 助手让面板直接打开某条视频（比如核对选题卡里引用的原话）
         const f = init.focus;
