@@ -681,6 +681,27 @@ def _opening(text: str | None) -> str | None:
     return line[:_OPENING_CHARS] + ("…" if len(line) > _OPENING_CHARS else "")
 
 
+_BATCH = 500  # 一次IN查询带多少个视频编号（SQLite变量数上限以内）
+_UNKNOWN_CREATOR = "（未知博主）"
+
+
+def _batched(conn: sqlite3.Connection, sql: str, keys: list[tuple[str, str]]):
+    """按平台分批跑「... WHERE platform=? AND video_id IN (...)」，避免一条视频一次查询。"""
+    by_platform: dict[str, list[str]] = {}
+    for plat, vid in keys:
+        by_platform.setdefault(plat, []).append(vid)
+    for plat, ids in by_platform.items():
+        for i in range(0, len(ids), _BATCH):
+            chunk = ids[i:i + _BATCH]
+            marks = ",".join("?" * len(chunk))
+            yield from conn.execute(sql.format(ids=marks), [plat, *chunk])
+
+
+def _question_key(text: str) -> str:
+    """去重用：统一写法，去掉句末标点（「能进面吗？」和「能进面吗」算同一条）。"""
+    return normalize_text(text).rstrip("?？!！。，,.~～ ")
+
+
 def tool_topic_brief(conn: sqlite3.Connection, args: dict) -> dict:
     query = _str_arg(args, "query", required=True)
     platform = _platform_arg(args)
@@ -693,104 +714,116 @@ def tool_topic_brief(conn: sqlite3.Connection, args: dict) -> dict:
         raise ToolError("话题词不能为空")
     matched = search.search(conn, query, platform=platform, limit=1_000_000)
     evidence = [r for r in matched if _is_evidence(r)]
+    sources = {(r.platform, r.video_id): [FIELD_NAMES.get(h.field, h.field) for h in r.hits
+                                          if not h.tag_only] for r in evidence}
+
+    # 先只取排序和聚合要用的列；逐字稿只给排在前面的几条取开头
     rows: dict[tuple[str, str], sqlite3.Row] = {}
-    for r in evidence:
-        row = conn.execute(
-            """SELECT v.platform, v.video_id, v.title, v.url, v.published_at, v.duration_seconds,
-                      v.likes, v.comments_count, v.favorites, v.shares,
-                      COALESCE(c.name, '') AS creator, t.text AS transcript
-               FROM videos v
-               LEFT JOIN creators c ON c.platform=v.platform AND c.creator_id=v.creator_id
-               LEFT JOIN transcripts t ON t.platform=v.platform AND t.video_id=v.video_id
-               WHERE v.platform=? AND v.video_id=?""",
-            (r.platform, r.video_id),
-        ).fetchone()
-        if row is None:
-            continue
+    for row in _batched(conn, """
+            SELECT v.platform, v.video_id, v.title, v.url, v.published_at, v.duration_seconds,
+                   v.likes, v.comments_count, v.favorites, v.shares,
+                   COALESCE(c.name, '') AS creator
+            FROM videos v
+            LEFT JOIN creators c ON c.platform=v.platform AND c.creator_id=v.creator_id
+            WHERE v.platform=? AND v.video_id IN ({ids})""", list(sources)):
         if max_minutes is not None and (
             _COMPILATION.search(row["title"])
             or (row["duration_seconds"] is not None and row["duration_seconds"] > max_minutes * 60)
         ):
             continue
-        rows[(r.platform, r.video_id)] = row
-    sources = {(r.platform, r.video_id): [FIELD_NAMES.get(h.field, h.field) for h in r.hits
-                                          if not h.tag_only] for r in evidence}
+        rows[(row["platform"], row["video_id"])] = row
 
-    ranked = sorted(rows.values(), key=lambda v: (v["likes"] is None, -(v["likes"] or 0)))
-    top = [{
-        "platform_name": PLATFORM_NAMES.get(v["platform"], v["platform"]),
-        "platform": v["platform"],
-        "video_id": v["video_id"],
-        "title": _short(v["title"]),
-        "url": v["url"],
-        "creator": v["creator"],
-        "published": _date(v["published_at"]),
-        "duration_seconds": v["duration_seconds"],
-        "likes": v["likes"],
-        "comments_count": v["comments_count"],
-        "favorites": v["favorites"],
-        "shares": v["shares"],
-        "matched_in": sources.get((v["platform"], v["video_id"]), []),
-        "areas": exam_areas(v["title"] + " " + (v["transcript"] or "")[:_AREA_OPENING_CHARS]),
-        "compilation": bool(_COMPILATION.search(v["title"])),
-        "opening": _opening(v["transcript"]),
-    } for v in ranked[:top_n]]
+    ranked = sorted(rows.values(), key=lambda v: (v["likes"] is None, -(v["likes"] or 0),
+                                                 v["platform"], v["video_id"]))[:top_n]
+    openings = {
+        (t["platform"], t["video_id"]): t["head"]
+        for t in _batched(conn, f"""
+            SELECT platform, video_id, substr(text, 1, {_AREA_OPENING_CHARS * 2}) AS head
+            FROM transcripts WHERE platform=? AND video_id IN ({{ids}})""",
+            [(v["platform"], v["video_id"]) for v in ranked])
+    }
+    top = []
+    for v in ranked:
+        head = openings.get((v["platform"], v["video_id"]))
+        top.append({
+            "platform_name": PLATFORM_NAMES.get(v["platform"], v["platform"]),
+            "platform": v["platform"],
+            "video_id": v["video_id"],
+            "title": _short(v["title"]),
+            "url": v["url"],
+            "creator": v["creator"],
+            "published": _date(v["published_at"]),
+            "duration_seconds": v["duration_seconds"],
+            "likes": v["likes"],
+            "comments_count": v["comments_count"],
+            "favorites": v["favorites"],
+            "shares": v["shares"],
+            "matched_in": sources.get((v["platform"], v["video_id"]), []),
+            "areas": exam_areas(v["title"] + " " + (head or "")[:_AREA_OPENING_CHARS]),
+            "compilation": bool(_COMPILATION.search(v["title"])),
+            "opening": _opening(head),
+        })
 
     creators: dict[tuple[str, str], dict] = {}
+    unknown_creator_videos = 0
     for v in rows.values():
-        key = (v["platform"], v["creator"] or "（未知博主）")
-        c = creators.setdefault(key, {
-            "platform_name": PLATFORM_NAMES.get(v["platform"], v["platform"]),
-            "creator": key[1], "videos": 0, "best_likes": None, "best_title": "", "best_url": "",
-        })
-        c["videos"] += 1
-        if v["likes"] is not None and (c["best_likes"] is None or v["likes"] > c["best_likes"]):
+        if not v["creator"]:
+            unknown_creator_videos += 1  # 不知道是谁发的：不进博主排行，单独计数
+            continue
+        key = (v["platform"], v["creator"])
+        c = creators.get(key)
+        if c is None:
+            c = creators[key] = {
+                "platform_name": PLATFORM_NAMES.get(v["platform"], v["platform"]),
+                "creator": v["creator"], "videos": 0, "best_likes": v["likes"],
+                "best_title": _short(v["title"]), "best_url": v["url"],
+            }
+        elif v["likes"] is not None and (c["best_likes"] is None or v["likes"] > c["best_likes"]):
             c["best_likes"], c["best_title"], c["best_url"] = v["likes"], _short(v["title"]), v["url"]
-    creator_list = sorted(creators.values(),
-                          key=lambda c: (-c["videos"], -(c["best_likes"] or 0)))[:15]
+        c["videos"] += 1
+    creator_list = sorted(creators.values(), key=lambda c: (
+        -c["videos"], c["best_likes"] is None, -(c["best_likes"] or 0), c["creator"]))[:15]
 
     timeline: dict[str, int] = {}
     for v in rows.values():
         month = (_date(v["published_at"]) or "")[:7] or "日期不详"
         timeline[month] = timeline.get(month, 0) + 1
 
-    questions: list[dict] = []
-    if question_n and rows:
-        seen: set[str] = set()
-        candidates = []
-        for (plat, vid), v in rows.items():
-            for c in conn.execute(
-                "SELECT text, likes FROM comments WHERE platform=? AND video_id=?", (plat, vid)
-            ):
-                text = " ".join(c["text"].split())
-                key = normalize_text(text)
-                if not 6 <= len(text) <= 200 or not _QUESTION.search(text) or key in seen:
-                    continue
-                seen.add(key)
-                candidates.append((c["likes"], text, v))
-        candidates.sort(key=lambda x: (x[0] is None, -(x[0] or 0)))
-        questions = [{
-            "question": text, "likes": likes, "areas": exam_areas(text),
-            "under_video": _short(v["title"], 40), "url": v["url"],
-            "platform_name": PLATFORM_NAMES.get(v["platform"], v["platform"]),
-        } for likes, text, v in candidates[:question_n]]
+    # 观众提问：同一个问题出现多次时留点赞最高的那条，全部扫完再排序
+    best: dict[str, tuple] = {}
+    if rows:
+        for c in _batched(conn, """
+                SELECT platform, video_id, text, likes FROM comments
+                WHERE platform=? AND video_id IN ({ids}) AND length(text) >= 6""", list(rows)):
+            text = " ".join(c["text"].split())
+            if not 6 <= len(text) <= 200 or not _QUESTION.search(text):
+                continue
+            key = _question_key(text)
+            rank = (c["likes"] is None, -(c["likes"] or 0))
+            if key not in best or rank < best[key][0]:
+                best[key] = (rank, c["likes"], text, rows[(c["platform"], c["video_id"])])
+    candidates = sorted(best.values(), key=lambda b: (b[0], b[2]))
+    questions = [{
+        "question": text, "likes": likes, "areas": exam_areas(text),
+        "under_video": _short(v["title"], 40), "url": v["url"],
+        "platform_name": PLATFORM_NAMES.get(v["platform"], v["platform"]),
+    } for _rank, likes, text, v in candidates[:question_n]]
+    # 所有提问（不止列出来的这几条）按考试的哪一块计数，教学类在前
+    area_counts: dict[str, int] = {}
+    for _rank, _likes, text, _v in candidates:
+        for area in exam_areas(text) or ["其他"]:
+            area_counts[area] = area_counts.get(area, 0) + 1
+    order = [name for name, _ in EXAM_AREAS] + ["其他"]
 
     by_platform: dict[str, int] = {}
     for v in rows.values():
         name = PLATFORM_NAMES.get(v["platform"], v["platform"])
         by_platform[name] = by_platform.get(name, 0) + 1
-    # 所有提问（不止列出来的这几条）按考试的哪一块计数，教学类在前
-    area_counts: dict[str, int] = {}
-    if question_n and rows:
-        for _likes, text, _v in candidates:
-            for area in exam_areas(text) or ["其他"]:
-                area_counts[area] = area_counts.get(area, 0) + 1
-    order = [name for name, _ in EXAM_AREAS] + ["其他"]
-    questions_by_area = {a: area_counts[a] for a in order if a in area_counts}
     note = ("视频只算标题、文案或逐字稿里讲到这个词的；只在话题标签或评论里出现的不算。"
-            "点赞数只在同一平台内可比，平台没给的留空。观众提问是按问号和「怎么」「有没有」等说法挑出来的，"
-            "不是全部评论。areas是按关键词归的类，可能有漏有错。" + UNVERIFIED)
-    if not evidence:
+            "点赞数只在同一平台内可比，平台没给的留空；跨平台时按平台分开看，或者传platform。"
+            "观众提问是按问号和「怎么」「有没有」等说法挑出来的，不是全部评论。"
+            "areas是按关键词归的类，可能有漏有错。opening为空表示这条没有逐字稿。" + UNVERIFIED)
+    if not rows:
         note = "没有视频在正文里讲到这个词：换更短、更具体的说法再试。" + note
     return {
         "query": query,
@@ -799,9 +832,11 @@ def tool_topic_brief(conn: sqlite3.Connection, args: dict) -> dict:
         "by_platform": by_platform,
         "top_videos": top,
         "creators": creator_list,
+        "unknown_creator_videos": unknown_creator_videos,
         "by_month": dict(sorted(timeline.items())),
         "audience_questions": questions,
-        "questions_by_area": questions_by_area,
+        "questions_total": len(candidates),
+        "questions_by_area": {a: area_counts[a] for a in order if a in area_counts},
         "note": note,
     }
 

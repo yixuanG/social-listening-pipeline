@@ -458,7 +458,8 @@ def test_topic_brief_ranks_evidence_and_collects_questions(library, conn):
     assert out["top_videos"][0]["opening"] is None  # 没有逐字稿
     assert [q["question"] for q in out["audience_questions"]] == ["230分能进面吗？"]
     assert out["audience_questions"][0]["likes"] == 40
-    assert {c["creator"] for c in out["creators"]} == {"贵州公考", "（未知博主）"}
+    assert [c["creator"] for c in out["creators"]] == ["贵州公考"]
+    assert out["unknown_creator_videos"] == 1  # 不知道博主的不进排行，单独计数
     assert out["by_month"] == {"2026-01": 2}
     assert out["by_platform"] == {"B站": 1, "抖音": 1}
 
@@ -471,19 +472,18 @@ def test_topic_brief_limits_and_empty(library):
     assert "不能为空" in error_text(library, "topic_brief", {"query": "  "})
 
 
-def test_skill_only_mentions_tools_that_exist():
+def test_skill_only_mentions_tools_and_fields_that_exist(library):
     import re
     from pathlib import Path
 
     skill = (Path(__file__).parent.parent / "integrations" / "workbuddy"
              / "douyin-topic-assistant" / "SKILL.md").read_text(encoding="utf-8")
-    names = {t["name"] for t in TOOLS}
-    mentioned = set(re.findall(r"`([a-z_]+)`", skill)) & {
-        n for n in re.findall(r"`([a-z_]+)`", skill) if "_" in n
-    }
-    # topic_brief的参数和返回字段
-    fields = {"top_videos", "audience_questions", "by_month", "questions_by_area", "max_minutes"}
-    assert mentioned - fields <= names, mentioned - fields - names
+    brief = call(library, "topic_brief", {"query": "贵州省考"})
+    known = {t["name"] for t in TOOLS} | set(brief) | set(brief["top_videos"][0])
+    known |= {p for t in TOOLS for p in t["inputSchema"]["properties"]}
+    known |= set(brief["audience_questions"][0]) if brief["audience_questions"] else set()
+    mentioned = set(re.findall(r"`([a-z][a-z_]+)`", skill))
+    assert mentioned - known == set()
 
 
 @pytest.mark.parametrize("text,areas", [
@@ -512,3 +512,48 @@ def test_topic_brief_short_videos_skip_compilations(library, conn):
     short = call(library, "topic_brief", {"query": "贵州省考", "max_minutes": 5})
     ids = [v["video_id"] for v in short["top_videos"]]
     assert ids == ["BV1"]  # 合集和超长的去掉；BV1时长不详，照常算
+
+
+def test_topic_brief_question_dedupe_keeps_most_liked(library, conn):
+    db.replace_comments(conn, "bilibili", "BV1", [
+        Comment("bilibili", "BV1", "a", "资料分析怎么提速啊", likes=None),
+        Comment("bilibili", "BV1", "b", "资料分析怎么提速啊？", likes=2),
+        Comment("bilibili", "BV1", "c", "资料分析怎么提速啊?", likes=80),
+        Comment("bilibili", "BV1", "d", "申论怎么学才好呢", likes=0),
+        Comment("bilibili", "BV1", "e", "大作文怎么开头比较好", likes=None),
+    ])
+    conn.commit()
+    out = call(library, "topic_brief", {"query": "贵州省考"})
+    qs = [(q["question"], q["likes"]) for q in out["audience_questions"]]
+    assert qs == [
+        ("资料分析怎么提速啊?", 80), ("申论怎么学才好呢", 0), ("大作文怎么开头比较好", None),
+    ]
+    assert out["questions_total"] == 3
+    assert out["questions_by_area"] == {
+        "行测·资料分析": 1, "申论·大作文": 1, "申论（总体）": 1, "备考规划": 1,
+    }
+    # 不带评论者昵称
+    assert all(set(q) == {"question", "likes", "areas", "under_video", "url", "platform_name"}
+               for q in out["audience_questions"])
+
+
+def test_topic_brief_platform_filter_and_lead_only_comments(library, conn):
+    db.upsert_video(conn, Video("douyin", "d4", "https://d/d4", "日常vlog"))
+    db.replace_comments(conn, "douyin", "d4", [
+        Comment("douyin", "d4", "x", "贵州省考怎么准备呀", likes=500),
+    ])
+    conn.commit()
+    out = call(library, "topic_brief", {"query": "贵州省考"})
+    # 只在评论里提到的视频是线索，它的评论不进观众提问
+    assert "d4" not in [v["video_id"] for v in out["top_videos"]]
+    assert all(q["url"] != "https://d/d4" for q in out["audience_questions"])
+    only = call(library, "topic_brief", {"query": "贵州省考", "platform": "bilibili"})
+    assert only["by_platform"] == {"B站": 1}
+
+
+def test_topic_brief_opening_truncated_and_bounds(library):
+    top = call(library, "topic_brief", {"query": "贵州省考"})["top_videos"][0]
+    assert top["opening"].endswith("…") and len(top["opening"]) == 121
+    for args, expected in [({"top_videos": 0}, "top_videos"), ({"questions": 51}, "questions"),
+                           ({"max_minutes": 0}, "max_minutes")]:
+        assert expected in error_text(library, "topic_brief", {"query": "贵州省考", **args})
