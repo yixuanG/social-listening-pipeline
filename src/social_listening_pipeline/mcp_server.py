@@ -1,0 +1,700 @@
+"""给WorkBuddy等支持MCP的AI助手用的只读接口：检索本地资料库，读视频信息、逐字稿和评论。
+
+走标准输入输出，一行一条JSON-RPC消息，只用标准库。标准输出只写协议消息，其他提示写到标准错误。
+每次调用都用只读方式重新打开库：采集同时在写也不冲突，新入库的内容下一次调用就能查到。
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import sqlite3
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+from . import config as config_mod
+from . import db, search
+from .models import PLATFORMS
+from .preprocess import extract_caption, normalize_text
+
+SERVER_NAME = "social-listening-pipeline"
+PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+PLATFORM_NAMES = {"bilibili": "B站", "douyin": "抖音", "xiaohongshu": "小红书", "channels": "视频号"}
+FIELD_NAMES = {"title": "标题", "caption": "平台文案", "transcript": "逐字稿", "comment": "评论"}
+TRANSCRIPT_SOURCES = {"platform_subtitle": "平台字幕", "local": "本机语音转写"}
+VERDICTS = {"relevant": "相关", "partial": "沾边", "irrelevant": "不相关"}
+CHINA_TZ = timezone(timedelta(hours=8))  # 四个平台都是国内平台，日期按北京时间给
+
+EVIDENCE = "正文证据"
+LEAD = "仅线索"
+UNVERIFIED = "视频里说的考试资讯、数据是博主的说法，没有经过核实。"
+
+INSTRUCTIONS = f"""这是一个本地短视频资料库（B站、抖音、小红书、视频号），存着视频的基本信息、平台文案、口播逐字稿和热门评论。
+用法：
+1. 先用search_videos按关键词找视频。它只认字面、不懂同义词：搜不到或太少时，换更短、更具体的词再搜（比如「贵州省考」「进面」「申论」），也可以拆成几个词分别搜。
+2. 结果里evidence为「{EVIDENCE}」的，说明标题、平台文案或逐字稿里出现了这个词；「{LEAD}」只在话题标签或评论里出现，不能据此说视频在讲这个主题。
+3. 要引用原话时，用find_in_video取这条视频里所有命中处的上下文，或用get_video读整篇逐字稿和评论。
+4. 回答时给出处：视频标题、平台、博主、发布日期和链接。{UNVERIFIED}
+5. 想知道库里有什么，用library_overview；按平台、批次、博主浏览用list_videos。"""
+
+_PLATFORM_PROP = {
+    "type": "string",
+    "enum": list(PLATFORMS),
+    "description": "平台：bilibili=B站，douyin=抖音，xiaohongshu=小红书，channels=视频号",
+}
+_VIDEO_PROPS = {
+    "platform": _PLATFORM_PROP,
+    "video_id": {"type": "string", "description": "视频编号，取自search_videos或list_videos的结果"},
+}
+_READ_ONLY = {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False}
+
+TOOLS: list[dict[str, Any]] = [
+    {
+        "name": "search_videos",
+        "title": "检索视频",
+        "description": (
+            "在本地视频资料库里按字面检索标题、平台文案、逐字稿和评论，按视频返回命中来源和原文摘录。"
+            f"只认字面、不懂同义词，搜不到时换更短更具体的词。evidence为「{EVIDENCE}」的排在前面；"
+            f"「{LEAD}」只在话题标签或评论里出现过这个词。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "搜索词，按字面匹配，例如「申论」「贵州省考」"},
+                "platform": _PLATFORM_PROP,
+                "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 10,
+                          "description": "最多返回多少条视频"},
+            },
+            "required": ["query"],
+            "additionalProperties": False,
+        },
+        "annotations": _READ_ONLY,
+    },
+    {
+        "name": "find_in_video",
+        "title": "在一条视频里找原话",
+        "description": (
+            "在一条视频的标题、平台文案、逐字稿和评论里找出某个词的每一处，给出前后文，"
+            "并标出在逐字稿里的大致位置。适合摘引原话。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                **_VIDEO_PROPS,
+                "query": {"type": "string", "description": "要找的词，按字面匹配"},
+                "context_chars": {"type": "integer", "minimum": 10, "maximum": 300, "default": 80,
+                                  "description": "每处命中前后各取多少字"},
+                "max_hits": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20},
+            },
+            "required": ["platform", "video_id", "query"],
+            "additionalProperties": False,
+        },
+        "annotations": _READ_ONLY,
+    },
+    {
+        "name": "get_video",
+        "title": "读一条视频",
+        "description": (
+            "读取一条视频的基本信息、平台文案、逐字稿（可分段读）、热门评论和主题相关性结论。"
+            "逐字稿较长时，用返回的next_offset作为transcript_offset接着读。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                **_VIDEO_PROPS,
+                "transcript_offset": {"type": "integer", "minimum": 0, "default": 0,
+                                      "description": "逐字稿从第几个字开始读"},
+                "transcript_chars": {"type": "integer", "minimum": 0, "maximum": 30000,
+                                     "default": 8000,
+                                     "description": "这次最多读多少字逐字稿；填0不读逐字稿"},
+                "comments_limit": {"type": "integer", "minimum": 0, "maximum": 100, "default": 20,
+                                   "description": "按点赞数取前多少条评论；填0不读评论"},
+            },
+            "required": ["platform", "video_id"],
+            "additionalProperties": False,
+        },
+        "annotations": _READ_ONLY,
+    },
+    {
+        "name": "list_videos",
+        "title": "浏览视频",
+        "description": "按平台、采集批次、博主名浏览库里的视频，按发布时间从新到旧排列。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "platform": _PLATFORM_PROP,
+                "run_id": {"type": "integer", "description": "采集批次编号，见library_overview"},
+                "creator": {"type": "string", "description": "博主名，包含这几个字即可"},
+                "has_transcript": {"type": "boolean", "description": "只看有或没有逐字稿的"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20},
+                "offset": {"type": "integer", "minimum": 0, "default": 0},
+            },
+            "additionalProperties": False,
+        },
+        "annotations": _READ_ONLY,
+    },
+    {
+        "name": "library_overview",
+        "title": "资料库概况",
+        "description": "看资料库里各平台有多少视频、多少有逐字稿和评论，以及最近的采集批次和主题。",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+        "annotations": _READ_ONLY,
+    },
+]
+
+
+class ToolError(Exception):
+    """给调用方看的错误：作为工具结果返回，不当成协议错误。"""
+
+
+class Library:
+    def __init__(self, config_path: Path | None = None) -> None:
+        self.config_path = config_path
+
+    def open(self) -> sqlite3.Connection:
+        try:
+            cfg = config_mod.load(self.config_path)
+        except config_mod.ConfigError as e:
+            raise ToolError(f"配置有问题：{e}") from e
+        path = cfg.db_path
+        if not path.exists():
+            raise ToolError(f"资料库还没有建：{path}。先在命令行运行一次 cpipe init")
+        conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=5000")
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        if version != db.SCHEMA_VERSION:
+            conn.close()
+            if version > db.SCHEMA_VERSION:
+                raise ToolError("资料库比这份程序新，请更新代码")
+            raise ToolError("资料库需要升级：在命令行运行一次 cpipe status，会自动升级")
+        return conn
+
+    def name(self) -> str:
+        """数据目录名；目录就叫data时用上一级的名字，好分清是哪个库。"""
+        try:
+            data_dir = config_mod.load(self.config_path).data_dir
+        except config_mod.ConfigError:
+            return ""
+        return data_dir.parent.name if data_dir.name == "data" else data_dir.name
+
+
+def _date(ts: int | None) -> str | None:
+    if ts is None:
+        return None
+    try:
+        return datetime.fromtimestamp(ts, CHINA_TZ).strftime("%Y-%m-%d")
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _short(text: str, limit: int = 80) -> str:
+    """抖音等平台没有单独的标题，整段文案就是标题；列表里只放开头。"""
+    line = " ".join(text.split())
+    return line if len(line) <= limit else line[:limit] + "…"
+
+
+def _str_arg(args: dict, key: str, required: bool = False) -> str | None:
+    value = args.get(key)
+    if value is None:
+        if required:
+            raise ToolError(f"缺少参数{key}")
+        return None
+    if not isinstance(value, str):
+        raise ToolError(f"参数{key}要是文字")
+    return value
+
+
+def _int_arg(args: dict, key: str, default: int, low: int, high: int | None = None) -> int:
+    value = args.get(key, default)
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ToolError(f"参数{key}要是整数")
+    if value < low or (high is not None and value > high):
+        raise ToolError(f"参数{key}要在{low}到{high}之间" if high is not None else f"{key}不能小于{low}")
+    return value
+
+
+def _platform_arg(args: dict, required: bool = False) -> str | None:
+    platform = _str_arg(args, "platform", required)
+    if platform is not None and platform not in PLATFORMS:
+        raise ToolError(f"不认识的平台：{platform}。可选：{'、'.join(PLATFORMS)}")
+    return platform
+
+
+def _video_basics(conn: sqlite3.Connection, keys: list[tuple[str, str]]) -> dict[tuple, dict]:
+    """批量取博主名、发布日期、有没有逐字稿。"""
+    out: dict[tuple, dict] = {}
+    for platform, video_id in keys:
+        row = conn.execute(
+            """SELECT COALESCE(c.name, '') AS creator, v.published_at,
+                      t.video_id IS NOT NULL AS has_transcript
+               FROM videos v
+               LEFT JOIN creators c ON c.platform=v.platform AND c.creator_id=v.creator_id
+               LEFT JOIN transcripts t ON t.platform=v.platform AND t.video_id=v.video_id
+               WHERE v.platform=? AND v.video_id=?""",
+            (platform, video_id),
+        ).fetchone()
+        if row is not None:
+            out[(platform, video_id)] = {
+                "creator": row["creator"],
+                "published": _date(row["published_at"]),
+                "has_transcript": bool(row["has_transcript"]),
+            }
+    return out
+
+
+def _is_evidence(result: search.SearchResult) -> bool:
+    return any(h.field in ("title", "caption", "transcript") and not h.tag_only
+               for h in result.hits)
+
+
+def tool_search_videos(conn: sqlite3.Connection, args: dict) -> dict:
+    query = _str_arg(args, "query", required=True)
+    platform = _platform_arg(args)
+    limit = _int_arg(args, "limit", 10, 1, 50)
+    if not normalize_text(query).strip():
+        raise ToolError("搜索词不能为空")
+    # 先取全部命中再截断，好告诉调用方一共有多少条、各占多少
+    everything = search.search(conn, query, platform=platform, limit=1_000_000)
+    shown = everything[:limit]
+    basics = _video_basics(conn, [(r.platform, r.video_id) for r in shown])
+    results = []
+    for r in shown:
+        extra = basics.get((r.platform, r.video_id), {})
+        results.append({
+            "platform": r.platform,
+            "platform_name": PLATFORM_NAMES.get(r.platform, r.platform),
+            "video_id": r.video_id,
+            "title": _short(r.title),
+            "url": r.url,
+            "creator": extra.get("creator", ""),
+            "published": extra.get("published"),
+            "has_transcript": extra.get("has_transcript", False),
+            "evidence": EVIDENCE if _is_evidence(r) else LEAD,
+            "hits": [
+                {
+                    "source": FIELD_NAMES.get(h.field, h.field) + ("（仅话题标签）" if h.tag_only else ""),
+                    "snippet": h.snippet,
+                }
+                for h in r.hits
+            ],
+        })
+    evidence = sum(1 for r in everything if _is_evidence(r))
+    by_platform: dict[str, int] = {}
+    for r in everything:
+        name = PLATFORM_NAMES.get(r.platform, r.platform)
+        by_platform[name] = by_platform.get(name, 0) + 1
+    note = "按字面匹配，不懂同义词。"
+    if not everything:
+        note += "没有命中：换更短、更具体的词，或拆成几个词分别搜。"
+    elif evidence == 0:
+        note += "命中的都只在话题标签或评论里，不能说明视频在讲这个主题；可以换个更具体的说法再搜。"
+    return {
+        "query": query,
+        "matched_videos": len(everything),
+        "evidence_videos": evidence,
+        "lead_only_videos": len(everything) - evidence,
+        "by_platform": by_platform,
+        "returned": len(results),
+        "note": note,
+        "results": results,
+    }
+
+
+def _get_video_row(conn: sqlite3.Connection, args: dict) -> sqlite3.Row:
+    platform = _platform_arg(args, required=True)
+    video_id = _str_arg(args, "video_id", required=True)
+    row = conn.execute(
+        """SELECT v.*, COALESCE(c.name, '') AS creator_name, c.followers AS creator_followers,
+                  COALESCE(c.url, '') AS creator_url
+           FROM videos v
+           LEFT JOIN creators c ON c.platform=v.platform AND c.creator_id=v.creator_id
+           WHERE v.platform=? AND v.video_id=?""",
+        (platform, video_id),
+    ).fetchone()
+    if row is None:
+        raise ToolError(f"库里没有这条视频：{platform}/{video_id}")
+    return row
+
+
+def _caption(row: sqlite3.Row) -> str:
+    try:
+        raw = json.loads(row["raw_json"])
+    except (ValueError, TypeError, RecursionError):
+        return ""
+    return extract_caption(row["platform"], raw)
+
+
+def tool_get_video(conn: sqlite3.Connection, args: dict) -> dict:
+    row = _get_video_row(conn, args)
+    offset = _int_arg(args, "transcript_offset", 0, 0)
+    chars = _int_arg(args, "transcript_chars", 8000, 0, 30000)
+    comments_limit = _int_arg(args, "comments_limit", 20, 0, 100)
+    platform, video_id = row["platform"], row["video_id"]
+    out: dict[str, Any] = {
+        "platform": platform,
+        "platform_name": PLATFORM_NAMES.get(platform, platform),
+        "video_id": video_id,
+        "title": row["title"],
+        "url": row["url"],
+        "creator": {"name": row["creator_name"], "followers": row["creator_followers"],
+                    "url": row["creator_url"]},
+        "published": _date(row["published_at"]),
+        "duration_seconds": row["duration_seconds"],
+        "likes": row["likes"],
+        "comments_count": row["comments_count"],
+        "favorites": row["favorites"],
+        "shares": row["shares"],
+        "views": row["views"],
+        "caption": _caption(row),
+        "note": "数字为空表示平台没给或没取到，不是0。" + UNVERIFIED,
+    }
+    t = conn.execute(
+        "SELECT text, source, model FROM transcripts WHERE platform=? AND video_id=?",
+        (platform, video_id),
+    ).fetchone()
+    if t is None:
+        out["transcript"] = None
+    else:
+        text = t["text"]
+        end = min(len(text), offset + chars)
+        out["transcript"] = {
+            "source": TRANSCRIPT_SOURCES.get(t["source"], t["source"]),
+            "total_chars": len(text),
+            "offset": offset,
+            "text": text[offset:end] if chars else "",
+            "next_offset": end if chars and end < len(text) else None,
+        }
+    if comments_limit:
+        rows = conn.execute(
+            """SELECT author_name, text, likes, published_at, parent_id FROM comments
+               WHERE platform=? AND video_id=?
+               ORDER BY likes IS NULL, likes DESC, comment_id LIMIT ?""",
+            (platform, video_id, comments_limit),
+        ).fetchall()
+        out["comments"] = [
+            {"author": c["author_name"], "text": c["text"], "likes": c["likes"],
+             "published": _date(c["published_at"]), "is_reply": bool(c["parent_id"])}
+            for c in rows
+        ]
+    out["relevance"] = [
+        {"topic": r["topic"], "verdict": VERDICTS.get(r["verdict"], "还没判出来"),
+         "reason": r["reason"], "judged_by": "规则" if r["source"] == "rule" else r["model"]}
+        for r in conn.execute(
+            """SELECT topic, verdict, reason, source, model FROM relevance
+               WHERE platform=? AND video_id=? AND status='done' ORDER BY topic""",
+            (platform, video_id),
+        )
+    ]
+    return out
+
+
+def _occurrences(text: str, query: str, context: int, limit: int) -> tuple[int, list[dict]]:
+    """数出所有命中；已经完整落在上一段摘录里的命中不再单独摘一段。"""
+    total, hits, pos, shown_until = 0, [], text.find(query), -1
+    while pos != -1:
+        total += 1
+        if len(hits) < limit and pos + len(query) > shown_until:
+            shown_until = pos + len(query) + context
+            start, end = max(0, pos - context), pos + len(query) + context
+            hits.append({
+                "position": pos,
+                "percent": round(pos * 100 / max(1, len(text))),
+                "excerpt": ("…" if start else "") + text[start:end] + ("…" if end < len(text) else ""),
+            })
+        pos = text.find(query, pos + len(query))
+    return total, hits
+
+
+def tool_find_in_video(conn: sqlite3.Connection, args: dict) -> dict:
+    row = _get_video_row(conn, args)
+    raw_query = _str_arg(args, "query", required=True)
+    query = normalize_text(raw_query)
+    if not query.strip():
+        raise ToolError("要找的词不能为空")
+    context = _int_arg(args, "context_chars", 80, 10, 300)
+    budget = _int_arg(args, "max_hits", 20, 1, 100)
+    platform, video_id = row["platform"], row["video_id"]
+    found: list[dict] = []
+    totals: dict[str, int] = {}
+
+    def scan(field: str, text: str, extra: dict | None = None) -> None:
+        nonlocal budget
+        total, hits = _occurrences(normalize_text(text), query, context, budget)
+        if not total:
+            return
+        totals[FIELD_NAMES[field]] = totals.get(FIELD_NAMES[field], 0) + total
+        for h in hits:
+            item = {"source": FIELD_NAMES[field], "excerpt": h["excerpt"]}
+            if field == "transcript":
+                item["at_percent"] = h["percent"]
+            item.update(extra or {})
+            found.append(item)
+        budget -= len(hits)
+
+    scan("title", row["title"])
+    scan("caption", _caption(row))
+    t = conn.execute(
+        "SELECT text FROM transcripts WHERE platform=? AND video_id=?", (platform, video_id)
+    ).fetchone()
+    if t is not None and budget > 0:
+        scan("transcript", t["text"])
+    for c in conn.execute(
+        """SELECT author_name, text, likes FROM comments WHERE platform=? AND video_id=?
+           ORDER BY likes IS NULL, likes DESC, comment_id""",
+        (platform, video_id),
+    ):
+        if budget <= 0:
+            break
+        scan("comment", c["text"], {"author": c["author_name"], "likes": c["likes"]})
+    return {
+        "platform": platform,
+        "platform_name": PLATFORM_NAMES.get(platform, platform),
+        "video_id": video_id,
+        "title": _short(row["title"]),
+        "url": row["url"],
+        "published": _date(row["published_at"]),
+        "query": raw_query,
+        "has_transcript": t is not None,
+        "counts": totals,
+        "hits": found,
+        "note": ("摘录是统一了全半角、大小写和空白后的文字；at_percent是在逐字稿里大约百分之几的位置。"
+                 + ("" if t is not None else "这条视频没有逐字稿，只查了标题、文案和评论。")),
+    }
+
+
+def tool_list_videos(conn: sqlite3.Connection, args: dict) -> dict:
+    platform = _platform_arg(args)
+    creator = _str_arg(args, "creator")
+    has_transcript = args.get("has_transcript")
+    if has_transcript is not None and not isinstance(has_transcript, bool):
+        raise ToolError("参数has_transcript要是true或false")
+    limit = _int_arg(args, "limit", 20, 1, 100)
+    offset = _int_arg(args, "offset", 0, 0)
+    where, params = [], []
+    if platform:
+        where.append("v.platform=?")
+        params.append(platform)
+    if "run_id" in args:
+        run_id = _int_arg(args, "run_id", 0, 0)
+        where.append("EXISTS (SELECT 1 FROM run_videos r WHERE r.run_id=? "
+                     "AND r.platform=v.platform AND r.video_id=v.video_id)")
+        params.append(run_id)
+    if creator:
+        where.append("instr(COALESCE(c.name, ''), ?)>0")
+        params.append(creator)
+    if has_transcript is not None:
+        where.append("t.video_id IS NOT NULL" if has_transcript else "t.video_id IS NULL")
+    clause = ("WHERE " + " AND ".join(where)) if where else ""
+    base = f"""FROM videos v
+               LEFT JOIN creators c ON c.platform=v.platform AND c.creator_id=v.creator_id
+               LEFT JOIN transcripts t ON t.platform=v.platform AND t.video_id=v.video_id
+               {clause}"""
+    total = conn.execute(f"SELECT COUNT(*) {base}", params).fetchone()[0]
+    rows = conn.execute(
+        f"""SELECT v.platform, v.video_id, v.title, v.url, v.published_at, v.likes,
+                   COALESCE(c.name, '') AS creator, t.video_id IS NOT NULL AS has_transcript
+            {base}
+            ORDER BY v.published_at IS NULL, v.published_at DESC, v.platform, v.video_id
+            LIMIT ? OFFSET ?""",
+        [*params, limit, offset],
+    ).fetchall()
+    return {
+        "total": total,
+        "offset": offset,
+        "next_offset": offset + len(rows) if offset + len(rows) < total else None,
+        "videos": [
+            {"platform": r["platform"], "platform_name": PLATFORM_NAMES.get(r["platform"]),
+             "video_id": r["video_id"], "title": _short(r["title"]), "url": r["url"],
+             "creator": r["creator"], "published": _date(r["published_at"]),
+             "likes": r["likes"], "has_transcript": bool(r["has_transcript"])}
+            for r in rows
+        ],
+    }
+
+
+def tool_library_overview(conn: sqlite3.Connection, args: dict, library: str = "") -> dict:
+    platforms = []
+    for r in conn.execute(
+        """SELECT v.platform, COUNT(*) AS videos, COUNT(t.video_id) AS with_transcript
+           FROM videos v LEFT JOIN transcripts t
+             ON t.platform=v.platform AND t.video_id=v.video_id
+           GROUP BY v.platform ORDER BY v.platform"""
+    ):
+        comments = conn.execute(
+            "SELECT COUNT(*) FROM comments WHERE platform=?", (r["platform"],)
+        ).fetchone()[0]
+        platforms.append({
+            "platform": r["platform"], "platform_name": PLATFORM_NAMES.get(r["platform"]),
+            "videos": r["videos"], "with_transcript": r["with_transcript"], "comments": comments,
+        })
+    runs = [
+        {"run_id": r["run_id"], "platform_name": PLATFORM_NAMES.get(r["platform"], r["platform"]),
+         "creator": r["creator"], "topic": r["topic"],
+         "started": _date(r["started_at"]), "finished": r["finished_at"] is not None,
+         "videos": r["videos"]}
+        for r in conn.execute(
+            """SELECT r.*, (SELECT COUNT(*) FROM run_videos x WHERE x.run_id=r.run_id) AS videos
+               FROM runs r ORDER BY r.run_id DESC LIMIT 10"""
+        )
+    ]
+    topics = [
+        {"topic": r["topic"], "relevant": r["relevant"], "partial": r["partial"],
+         "irrelevant": r["irrelevant"]}
+        for r in conn.execute(
+            """SELECT topic, SUM(verdict='relevant') AS relevant, SUM(verdict='partial') AS partial,
+                      SUM(verdict='irrelevant') AS irrelevant
+               FROM relevance WHERE status='done' GROUP BY topic ORDER BY topic"""
+        )
+    ]
+    return {
+        "library": library,
+        "total_videos": sum(p["videos"] for p in platforms),
+        "platforms": platforms,
+        "recent_runs": runs,
+        "relevance_by_topic": topics,
+    }
+
+
+HANDLERS = {
+    "search_videos": tool_search_videos,
+    "get_video": tool_get_video,
+    "find_in_video": tool_find_in_video,
+    "list_videos": tool_list_videos,
+}
+
+
+def _tool_result(value: Any = None, error: str | None = None) -> dict:
+    if error is not None:
+        return {"isError": True, "content": [{"type": "text", "text": error}]}
+    return {
+        "content": [{"type": "text", "text": json.dumps(value, ensure_ascii=False)}],
+        "structuredContent": value,
+    }
+
+
+class Server:
+    def __init__(self, config_path: Path | None = None) -> None:
+        self.library = Library(config_path)
+
+    def call_tool(self, name: str, args: dict) -> dict:
+        if name != "library_overview" and name not in HANDLERS:
+            raise LookupError(name)
+        try:
+            with contextlib.closing(self.library.open()) as conn:
+                if name == "library_overview":
+                    value = tool_library_overview(conn, args, self.library.name())
+                else:
+                    value = HANDLERS[name](conn, args)
+        except ToolError as e:
+            return _tool_result(error=str(e))
+        except sqlite3.Error as e:
+            return _tool_result(error=f"读库出错：{e}")
+        return _tool_result(value)
+
+    def handle(self, method: str, params: dict) -> dict:
+        if method == "initialize":
+            asked = params.get("protocolVersion")
+            return {
+                "protocolVersion": asked if asked in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[1],
+                "capabilities": {"tools": {"listChanged": False}},
+                "serverInfo": {"name": SERVER_NAME, "title": "短视频资料库", "version": _version()},
+                "instructions": INSTRUCTIONS,
+            }
+        if method == "ping":
+            return {}
+        if method == "tools/list":
+            return {"tools": TOOLS}
+        if method == "tools/call":
+            name = params.get("name")
+            args = params.get("arguments") or {}
+            if not isinstance(name, str) or not isinstance(args, dict):
+                raise _RpcError(-32602, "tools/call要有工具名name和参数对象arguments")
+            try:
+                return self.call_tool(name, args)
+            except LookupError:
+                raise _RpcError(-32602, f"没有这个工具：{name}") from None
+        # 没声明这些能力，但有的客户端照样会问；回空列表比报错稳妥
+        if method in ("resources/list", "resources/templates/list", "prompts/list"):
+            key = {"resources/list": "resources", "resources/templates/list": "resourceTemplates",
+                   "prompts/list": "prompts"}[method]
+            return {key: []}
+        raise _RpcError(-32601, f"不支持的方法：{method}")
+
+    def respond(self, line: str) -> dict | None:
+        """处理一行消息；通知（没有id）不回。"""
+        try:
+            message = json.loads(line)
+        except ValueError:
+            return {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "不是合法的JSON"}}
+        if not isinstance(message, dict) or "method" not in message:
+            if isinstance(message, dict) and "id" in message:
+                return None  # 对方发来的响应；本服务不向对方发请求，忽略
+            return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "无效请求"}}
+        if "id" not in message:
+            return None
+        ident = message["id"]
+        params = message.get("params") or {}
+        try:
+            if not isinstance(params, dict):
+                raise _RpcError(-32602, "params要是对象")
+            result = self.handle(message["method"], params)
+        except _RpcError as e:
+            return {"jsonrpc": "2.0", "id": ident, "error": {"code": e.code, "message": e.message}}
+        except Exception as e:  # noqa: BLE001 —— 任何意外都回错误，不让服务退出
+            print(f"处理{message.get('method')}时出错：{e!r}", file=sys.stderr)
+            return {"jsonrpc": "2.0", "id": ident,
+                    "error": {"code": -32603, "message": f"服务内部出错：{str(e)[:300]}"}}
+        return {"jsonrpc": "2.0", "id": ident, "result": result}
+
+
+class _RpcError(Exception):
+    def __init__(self, code: int, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+def _version() -> str:
+    try:
+        from importlib.metadata import version
+
+        return version(SERVER_NAME)
+    except Exception:  # noqa: BLE001
+        return "0.0.0"
+
+
+def serve(config_path: Path | None = None, stdin=None, stdout=None) -> int:
+    """按字节读写、统一用UTF-8，读到输入结束为止。
+
+    标准输出只写协议消息：处理期间任何print都改写到标准错误。
+    """
+    stdin = stdin if stdin is not None else sys.stdin.buffer
+    out = stdout if stdout is not None else sys.stdout.buffer
+    server = Server(config_path)
+    with contextlib.redirect_stdout(sys.stderr):
+        for raw in stdin:
+            line = raw.decode("utf-8", errors="replace")
+            if not line.strip():
+                continue
+            reply = server.respond(line)
+            if reply is None:
+                continue
+            out.write((json.dumps(reply, ensure_ascii=False) + "\n").encode("utf-8"))
+            out.flush()
+    return 0
+
+
+def workbuddy_config(config_path: Path) -> dict:
+    """生成填进WorkBuddy（或其他MCP客户端）mcp.json的一段配置。"""
+    return {
+        "mcpServers": {
+            "social-listening": {
+                "command": sys.executable,
+                "args": ["-m", "social_listening_pipeline.cli", "mcp", "--config",
+                         str(config_path.expanduser().resolve())],
+            }
+        }
+    }

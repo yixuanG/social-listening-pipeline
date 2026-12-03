@@ -100,6 +100,20 @@ def cmd_search(cfg: config_mod.Config, args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_mcp(args: argparse.Namespace) -> int:
+    """配置有问题也照常启动：错误放在每次调用的结果里，AI助手那边能看到原因。"""
+    import json
+    from pathlib import Path
+
+    from . import mcp_server
+
+    path = Path(args.config).expanduser() if args.config else config_mod.config_path()
+    if args.print_config:
+        print(json.dumps(mcp_server.workbuddy_config(path), ensure_ascii=False, indent=2))
+        return 0
+    return mcp_server.serve(path)
+
+
 def _positive_int(text: str) -> int:
     n = int(text)
     if n <= 0:
@@ -463,7 +477,17 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--limit", type=_positive_int, help="这次最多转多少条")
     p.set_defaults(func=cmd_transcribe)
 
+    p = sub.add_parser(
+        "mcp", help="作为MCP服务运行（只读），让WorkBuddy等AI助手检索本地资料库"
+    )
+    p.add_argument("--config", help="配置文件路径；不填时和其他命令一样找默认配置")
+    p.add_argument("--print-config", action="store_true",
+                   help="不启动服务，打印一段可以填进WorkBuddy的mcp.json的配置")
+    p.set_defaults(func=None)
+
     args = parser.parse_args(argv)
+    if args.command == "mcp":
+        return cmd_mcp(args)
     try:
         cfg = config_mod.load()
     except config_mod.ConfigError as e:

@@ -1,0 +1,279 @@
+import io
+import json
+import sqlite3
+import subprocess
+import sys
+
+import pytest
+
+from social_listening_pipeline import db
+from social_listening_pipeline.mcp_server import TOOLS, Server, serve
+from social_listening_pipeline.models import Comment, Creator, Transcript, Video
+
+# 2026-01-13 12:00 北京时间
+PUBLISHED = 1768276800
+
+
+@pytest.fixture
+def library(conn, tmp_path):
+    data_dir = tmp_path / "data"
+    config = tmp_path / "config.toml"
+    config.write_text(f'data_dir = "{data_dir}"\n', encoding="utf-8")
+    db.upsert_creator(conn, Creator("bilibili", "u1", "贵州公考"))
+    db.upsert_video(conn, Video(
+        "bilibili", "BV1", "https://b/BV1", "一个视频讲清楚贵州省考", creator_id="u1",
+        published_at=PUBLISHED, likes=261, raw={"description": "省考扫盲"},
+    ))
+    long_text = "开场寒暄。" + "这里讲申论。" * 3 + "中间" * 2000 + "结尾讲进面分数。"
+    db.save_transcript(conn, Transcript("bilibili", "BV1", long_text, "platform_subtitle", "zh"))
+    db.replace_comments(conn, "bilibili", "BV1", [
+        Comment("bilibili", "BV1", "c1", "进面了！", likes=5, author_name="甲"),
+        Comment("bilibili", "BV1", "c2", "求资料", likes=50, author_name="乙"),
+    ])
+    db.upsert_video(conn, Video(
+        "xiaohongshu", "n1", "https://x/n1", "#贵州省考[话题]# 日常",
+        raw={"desc": "#贵州省考[话题]# 今天去爬山"},
+    ))
+    db.upsert_video(conn, Video("douyin", "d1", "https://d/d1", "无关" * 100))
+    conn.commit()
+    return Server(config)
+
+
+def call(server, name, args=None):
+    result = server.call_tool(name, args or {})
+    assert not result.get("isError"), result
+    assert json.loads(result["content"][0]["text"]) == result["structuredContent"]
+    return result["structuredContent"]
+
+
+def error_text(server, name, args):
+    result = server.call_tool(name, args)
+    assert result["isError"]
+    return result["content"][0]["text"]
+
+
+def test_search_separates_evidence_from_tag_only_leads(library):
+    out = call(library, "search_videos", {"query": "贵州省考"})
+    assert out["matched_videos"] == 2
+    assert (out["evidence_videos"], out["lead_only_videos"]) == (1, 1)
+    first, second = out["results"]
+    assert (first["video_id"], first["evidence"]) == ("BV1", "正文证据")
+    assert first["creator"] == "贵州公考" and first["published"] == "2026-01-13"
+    assert first["has_transcript"] is True and first["platform_name"] == "B站"
+    assert second["evidence"] == "仅线索"
+    assert all("仅话题标签" in h["source"] for h in second["hits"])
+
+
+def test_search_counts_everything_but_returns_limit(library):
+    out = call(library, "search_videos", {"query": "贵州省考", "limit": 1})
+    assert out["matched_videos"] == 2 and out["returned"] == 1
+    assert out["by_platform"] == {"B站": 1, "小红书": 1}
+
+
+def test_search_hints_when_nothing_or_only_leads(library):
+    assert "换更短" in call(library, "search_videos", {"query": "不存在的词"})["note"]
+    lead = call(library, "search_videos", {"query": "贵州省考", "platform": "xiaohongshu"})
+    assert "不能说明" in lead["note"]
+
+
+def test_long_titles_are_shortened_in_lists(library):
+    out = call(library, "list_videos", {"platform": "douyin"})
+    assert out["videos"][0]["title"].endswith("…")
+    assert len(out["videos"][0]["title"]) == 81
+    full = call(library, "get_video", {"platform": "douyin", "video_id": "d1"})
+    assert full["title"] == "无关" * 100
+
+
+def test_get_video_pages_transcript_and_sorts_comments(library):
+    out = call(library, "get_video", {"platform": "bilibili", "video_id": "BV1",
+                                      "transcript_chars": 100, "comments_limit": 1})
+    t = out["transcript"]
+    assert t["source"] == "平台字幕" and t["offset"] == 0 and len(t["text"]) == 100
+    assert t["next_offset"] == 100
+    assert out["caption"] == "省考扫盲"
+    assert [c["author"] for c in out["comments"]] == ["乙"]
+
+    rest = call(library, "get_video", {"platform": "bilibili", "video_id": "BV1",
+                                       "transcript_offset": 100, "transcript_chars": 30000})
+    assert rest["transcript"]["next_offset"] is None
+    assert t["text"] + rest["transcript"]["text"] == (
+        call(library, "get_video", {"platform": "bilibili", "video_id": "BV1",
+                                    "transcript_chars": 30000})["transcript"]["text"]
+    )
+
+
+def test_get_video_without_transcript_or_comments(library):
+    out = call(library, "get_video", {"platform": "xiaohongshu", "video_id": "n1",
+                                      "comments_limit": 0})
+    assert out["transcript"] is None and "comments" not in out
+    assert out["likes"] is None  # 平台没给的数字留空，不是0
+
+
+def test_find_in_video_reports_every_place_without_repeating(library):
+    out = call(library, "find_in_video", {"platform": "bilibili", "video_id": "BV1",
+                                          "query": "申论", "context_chars": 20})
+    assert out["counts"] == {"逐字稿": 3}
+    # 三处挨得很近，落在同一段摘录里
+    assert len(out["hits"]) == 1 and out["hits"][0]["at_percent"] == 0
+
+    far = call(library, "find_in_video", {"platform": "bilibili", "video_id": "BV1",
+                                          "query": "进面"})
+    sources = [h["source"] for h in far["hits"]]
+    assert sources == ["逐字稿", "评论"]
+    assert far["hits"][0]["at_percent"] > 90
+    assert far["hits"][1]["author"] == "甲"
+
+
+def test_find_in_video_respects_max_hits(library):
+    out = call(library, "find_in_video", {"platform": "bilibili", "video_id": "BV1",
+                                          "query": "中间", "context_chars": 10, "max_hits": 2})
+    assert len(out["hits"]) == 2 and out["counts"]["逐字稿"] == 2000
+
+
+def test_list_videos_filters(library, conn):
+    run = db.start_run(conn, "bilibili", topic="贵州考公")
+    db.link_run(conn, run, "bilibili", "BV1")
+    conn.commit()
+    in_run = call(library, "list_videos", {"run_id": run})["videos"]
+    assert [v["video_id"] for v in in_run] == ["BV1"]
+    assert call(library, "list_videos", {"creator": "公考"})["total"] == 1
+    assert call(library, "list_videos", {"has_transcript": False})["total"] == 2
+    page = call(library, "list_videos", {"limit": 2})
+    assert page["total"] == 3 and page["next_offset"] == 2
+    assert page["videos"][0]["video_id"] == "BV1"  # 有发布时间的排前
+
+
+def test_overview(library):
+    out = call(library, "library_overview")
+    assert out["total_videos"] == 3
+    bili = next(p for p in out["platforms"] if p["platform"] == "bilibili")
+    assert (bili["videos"], bili["with_transcript"], bili["comments"]) == (1, 1, 2)
+
+
+@pytest.mark.parametrize("name,args,expected", [
+    ("search_videos", {"query": "  "}, "不能为空"),
+    ("search_videos", {"query": "申论", "limit": 0}, "limit"),
+    ("search_videos", {"query": "申论", "platform": "weibo"}, "不认识的平台"),
+    ("search_videos", {"query": 3}, "要是文字"),
+    ("get_video", {"platform": "bilibili", "video_id": "nope"}, "库里没有"),
+    ("get_video", {"platform": "bilibili"}, "缺少参数video_id"),
+    ("list_videos", {"has_transcript": "yes"}, "true或false"),
+])
+def test_bad_arguments_come_back_as_tool_errors(library, name, args, expected):
+    assert expected in error_text(library, name, args)
+
+
+def test_does_not_write_to_the_library(library, conn):
+    before = conn.execute("SELECT COUNT(*) FROM search_text").fetchone()[0]
+    for name, args in [("search_videos", {"query": "申论"}), ("library_overview", {}),
+                       ("get_video", {"platform": "bilibili", "video_id": "BV1"})]:
+        call(library, name, args)
+    assert conn.execute("SELECT COUNT(*) FROM search_text").fetchone()[0] == before
+    with pytest.raises(sqlite3.OperationalError):
+        library.library.open().execute("DELETE FROM videos")
+
+
+def test_missing_or_old_library_is_explained(tmp_path):
+    config = tmp_path / "config.toml"
+    config.write_text(f'data_dir = "{tmp_path / "data"}"\n', encoding="utf-8")
+    server = Server(config)
+    assert "cpipe init" in error_text(server, "library_overview", {})
+    assert not (tmp_path / "data" / "pipeline.db").exists()  # 不替用户建库
+
+    (tmp_path / "data").mkdir()
+    old = sqlite3.connect(tmp_path / "data" / "pipeline.db")
+    old.execute("PRAGMA user_version=3")
+    old.close()
+    assert "cpipe status" in error_text(server, "library_overview", {})
+
+
+def test_bad_config_is_reported_per_call(tmp_path):
+    server = Server(tmp_path / "missing.toml")
+    assert "配置有问题" in error_text(server, "library_overview", {})
+
+
+def rpc(server, message):
+    reply = server.respond(json.dumps(message, ensure_ascii=False))
+    return reply
+
+
+def test_protocol_handshake_and_tool_list(library):
+    reply = rpc(library, {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                          "params": {"protocolVersion": "2025-06-18"}})
+    result = reply["result"]
+    assert result["protocolVersion"] == "2025-06-18"
+    assert result["capabilities"] == {"tools": {"listChanged": False}}
+    assert "search_videos" in result["instructions"]
+    unknown = rpc(library, {"jsonrpc": "2.0", "id": 2, "method": "initialize",
+                            "params": {"protocolVersion": "1999-01-01"}})
+    assert unknown["result"]["protocolVersion"] == "2025-06-18"
+
+    tools = rpc(library, {"jsonrpc": "2.0", "id": 3, "method": "tools/list"})["result"]["tools"]
+    assert [t["name"] for t in tools] == [t["name"] for t in TOOLS]
+    assert all(t["annotations"]["readOnlyHint"] for t in tools)
+    assert all(t["inputSchema"]["type"] == "object" for t in tools)
+
+
+def test_protocol_errors(library):
+    assert rpc(library, {"jsonrpc": "2.0", "method": "notifications/initialized"}) is None
+    assert rpc(library, {"jsonrpc": "2.0", "id": 1, "method": "nope"})["error"]["code"] == -32601
+    bad_tool = rpc(library, {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                             "params": {"name": "drop_table", "arguments": {}}})
+    assert bad_tool["error"]["code"] == -32602
+    assert library.respond("{not json")["error"]["code"] == -32700
+    assert rpc(library, {"jsonrpc": "2.0", "id": 3, "method": "ping"})["result"] == {}
+    assert rpc(library, {"jsonrpc": "2.0", "id": 4, "method": "prompts/list"})["result"] == {
+        "prompts": []
+    }
+
+
+def test_serve_writes_only_protocol_messages(library, monkeypatch, capsys):
+    def noisy(*args, **kwargs):
+        print("这行不能进标准输出")
+        return {"x": 1}
+
+    monkeypatch.setitem(
+        sys.modules["social_listening_pipeline.mcp_server"].HANDLERS, "search_videos", noisy
+    )
+    lines = [
+        {"jsonrpc": "2.0", "id": 1, "method": "ping"},
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+         "params": {"name": "search_videos", "arguments": {"query": "申论"}}},
+    ]
+    stdin = io.BytesIO(
+        b"\n".join(json.dumps(m, ensure_ascii=False).encode() for m in lines) + b"\n\n"
+    )
+    stdout = io.BytesIO()
+    serve(library.library.config_path, stdin=stdin, stdout=stdout)
+    replies = [json.loads(line) for line in stdout.getvalue().decode().splitlines()]
+    assert [r["id"] for r in replies] == [1, 2]
+    assert "这行不能进标准输出" in capsys.readouterr().err
+
+
+def test_cli_runs_as_stdio_server(library):
+    messages = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+         "params": {"name": "search_videos", "arguments": {"query": "贵州省考"}}},
+    ]
+    proc = subprocess.run(
+        [sys.executable, "-m", "social_listening_pipeline.cli", "mcp",
+         "--config", str(library.library.config_path)],
+        input="\n".join(json.dumps(m, ensure_ascii=False) for m in messages).encode(),
+        capture_output=True, timeout=60, check=True,
+    )
+    replies = [json.loads(line) for line in proc.stdout.decode().splitlines()]
+    assert replies[1]["result"]["structuredContent"]["matched_videos"] == 2
+
+
+def test_print_config_points_back_to_this_command(tmp_path):
+    config = tmp_path / "config.toml"
+    proc = subprocess.run(
+        [sys.executable, "-m", "social_listening_pipeline.cli", "mcp", "--config", str(config),
+         "--print-config"],
+        capture_output=True, timeout=60, check=True,
+    )
+    entry = json.loads(proc.stdout)["mcpServers"]["social-listening"]
+    assert entry["command"] == sys.executable
+    assert entry["args"][-3:] == ["mcp", "--config", str(config.resolve())]
