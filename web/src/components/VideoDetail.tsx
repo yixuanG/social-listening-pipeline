@@ -3,7 +3,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { callTool, canSendToChat, copyText, openLink, sendToChat } from "../api";
 import { citation, findRanges, formatCount, formatDuration, highlight } from "../text";
 import type { VideoDetail as Detail } from "../types";
-import { Button, SourceTag } from "./ui";
+import { Button, SourceTag, TabButton, TabList } from "./ui";
 
 interface FoundHit {
   source: string;
@@ -150,7 +150,7 @@ export function VideoDetail({
     <article className="flex h-full min-h-0 flex-col">
       <header className="border-b border-line px-5 pt-4 pb-3">
         {onBack && (
-          <Button variant="ghost" className="-ml-2 mb-1" onClick={onBack}>
+          <Button variant="ghost" className="-ml-3 mb-1" onClick={onBack}>
             <ArrowLeft size={15} /> 返回结果
           </Button>
         )}
@@ -162,31 +162,29 @@ export function VideoDetail({
           <span>赞 {formatCount(video.likes)}</span>
           {video.views != null && <span>播放 {formatCount(video.views)}</span>}
         </div>
-        <h1 className="mt-1 text-[17px] leading-7 font-semibold">{video.title || "（无标题）"}</h1>
+        <h1 className="mt-1 text-[18px] leading-7 font-semibold tracking-tight">{video.title || "（无标题）"}</h1>
         <div className="mt-2 flex flex-wrap gap-2">
           <Button variant="primary" onClick={open}>
             <ExternalLink size={15} /> 打开原视频
           </Button>
         </div>
-        <nav className="mt-3 -mb-3 flex gap-4 text-[13px]" role="tablist">
-          {tabs
-            .filter((t) => t.show)
-            .map((t) => (
-              <button
-                key={t.key}
-                id={`tab-${t.key}`}
-                role="tab"
-                aria-controls="detail-panel"
-                aria-selected={tab === t.key}
-                onClick={() => setTab(t.key)}
-                className={`border-b-2 pb-2 ${
-                  tab === t.key ? "border-accent text-fg" : "border-transparent text-muted hover:text-fg"
-                }`}
-              >
-                {t.label}
-              </button>
-            ))}
-        </nav>
+        <div className="mt-3 overflow-x-auto">
+          <TabList>
+            {tabs
+              .filter((t) => t.show)
+              .map((t) => (
+                <TabButton
+                  key={t.key}
+                  id={`tab-${t.key}`}
+                  controls="detail-panel"
+                  selected={tab === t.key}
+                  onClick={() => setTab(t.key)}
+                >
+                  {t.label}
+                </TabButton>
+              ))}
+          </TabList>
+        </div>
       </header>
 
       <div
@@ -201,17 +199,17 @@ export function VideoDetail({
 
         {tab === "transcript" && video.transcript && (
           <>
-            <div className="sticky -top-4 z-10 -mx-5 -mt-4 mb-3 flex items-center gap-2 border-b border-line bg-bg px-5 py-2 text-[12px] text-muted">
+            <div className="sticky -top-4 z-10 -mx-5 -mt-4 mb-3 flex items-center gap-2 border-b border-line bg-bg/95 px-5 py-1.5 text-[12px] text-muted backdrop-blur">
               <span>{video.transcript.source} · {video.transcript.total_chars}字</span>
               {spots.length > 0 && (
                 <>
                   <span className="ml-auto">
                     「{query}」第{active + 1}/{spots.length}处
                   </span>
-                  <Button variant="ghost" aria-label="上一处" onClick={() => setActive((a) => (a - 1 + spots.length) % spots.length)}>
+                  <Button variant="ghost" size="icon" aria-label="上一处" onClick={() => setActive((a) => (a - 1 + spots.length) % spots.length)}>
                     <ArrowUp size={15} />
                   </Button>
-                  <Button variant="ghost" aria-label="下一处" onClick={() => setActive((a) => (a + 1) % spots.length)}>
+                  <Button variant="ghost" size="icon" aria-label="下一处" onClick={() => setActive((a) => (a + 1) % spots.length)}>
                     <ArrowDown size={15} />
                   </Button>
                 </>
@@ -226,7 +224,7 @@ export function VideoDetail({
         {tab === "comments" && (
           <ul className="space-y-3">
             {(video.comments ?? []).map((c, i) => (
-              <li key={i} className="border-b border-line pb-3">
+              <li key={i} className="border-b border-line pb-3 last:border-0">
                 <div className="text-[12px] text-muted">
                   {c.author || "匿名"} · 赞 {formatCount(c.likes)}
                   {c.is_reply && " · 回复"}
@@ -295,14 +293,14 @@ function QuoteList({
         {found.hits.map((h, i) => {
           const where = h.source === "逐字稿" && h.at_percent != null ? `逐字稿约${h.at_percent}%处` : h.source;
           return (
-            <li key={i} className="rounded-lg border border-line p-3">
-              <div className="mb-1 flex items-center gap-2 text-[12px] text-muted">
+            <li key={i} className="rounded-xl border border-line bg-bg p-4 shadow-sm">
+              <div className="mb-2 flex items-center gap-2 text-[12px] text-muted">
                 <SourceTag source={h.source} />
                 {h.at_percent != null && <span>约{h.at_percent}%处</span>}
                 {h.author && <span>{h.author} · 赞 {formatCount(h.likes)}</span>}
               </div>
               <p className="text-[15px] leading-7">{highlight(h.excerpt, query)}</p>
-              <div className="mt-2 flex gap-2">
+              <div className="mt-3 flex gap-2">
                 <Button onClick={() => onCopy(h.excerpt, where)}>
                   <Copy size={14} /> 复制这段和出处
                 </Button>
