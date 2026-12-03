@@ -91,3 +91,66 @@ def test_oversized_body_is_refused(ui):
     status, _ = request(ui, "POST", "/api/tools/library_overview", "x" * (70 * 1024),
                         {"X-Cpipe-Token": ui.token})
     assert status == 400
+
+
+def test_query_string_still_serves_page(ui):
+    status, data = request(ui, "GET", "/?q=%E7%94%B3%E8%AE%BA")
+    assert status == 200 and b"cpipe-token" in data
+
+
+def test_page_cannot_be_framed_by_other_sites(ui):
+    port = ui.server_address[1]
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    conn.request("GET", "/", headers={"Host": f"127.0.0.1:{port}"})
+    resp = conn.getresponse()
+    resp.read()
+    assert resp.getheader("X-Frame-Options") == "DENY"
+    assert "frame-ancestors 'none'" in resp.getheader("Content-Security-Policy")
+    conn.close()
+
+
+def test_preflight_gets_no_cors_permission(ui):
+    port = ui.server_address[1]
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    conn.request("OPTIONS", "/api/tools/library_overview", headers={
+        "Host": f"127.0.0.1:{port}", "Origin": "http://evil.example",
+        "Access-Control-Request-Method": "POST",
+        "Access-Control-Request-Headers": "x-cpipe-token",
+    })
+    resp = conn.getresponse()
+    resp.read()
+    assert resp.status >= 400 and resp.getheader("Access-Control-Allow-Origin") is None
+    conn.close()
+
+
+@pytest.mark.parametrize("origin,ok", [
+    ("null", False),
+    ("http://localhost:{port}", True),
+    ("https://127.0.0.1:{port}", False),
+])
+def test_origin_rules(ui, origin, ok):
+    port = ui.server_address[1]
+    status, _ = request(ui, "POST", "/api/tools/library_overview", "{}",
+                        {"X-Cpipe-Token": ui.token, "Origin": origin.format(port=port)})
+    assert (status == 200) == ok
+
+
+@pytest.mark.parametrize("length", ["-1", "abc"])
+def test_bad_content_length(ui, length):
+    port = ui.server_address[1]
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    conn.putrequest("POST", "/api/tools/library_overview", skip_host=True)
+    conn.putheader("Host", f"127.0.0.1:{port}")
+    conn.putheader("X-Cpipe-Token", ui.token)
+    conn.putheader("Content-Length", length)
+    conn.endheaders()
+    resp = conn.getresponse()
+    resp.read()
+    assert resp.status == 400
+    conn.close()
+
+
+def test_missing_page_explains_how_to_build(ui, monkeypatch):
+    monkeypatch.setattr(ui_server, "page_html", lambda: None)
+    status, data = request(ui, "GET", "/")
+    assert status == 200 and "npm run build" in data.decode()

@@ -12,8 +12,4 @@ export default defineConfig({
     emptyOutDir: true,
     chunkSizeWarningLimit: 2000,
   },
-  server: {
-    // npm run dev 时，接口转给另开的 cpipe ui --no-open
-    proxy: { "/api": "http://127.0.0.1:8765" },
-  },
 });

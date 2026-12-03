@@ -1,6 +1,6 @@
 import { Search } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { callTool, start, type Mode } from "./api";
+import { callTool, onLaterWorkbench, start, type Mode, type WorkbenchStart } from "./api";
 import { ResultList } from "./components/ResultList";
 import { Chip } from "./components/ui";
 import { VideoDetail } from "./components/VideoDetail";
@@ -34,60 +34,83 @@ export function AppShell() {
   const [toast, setToast] = useState<{ text: string; tone: "ok" | "error" } | null>(null);
   const [manualCopy, setManualCopy] = useState<string | null>(null);
   const composing = useRef(false);
+  const searchId = useRef(0);
+  const toastTimer = useRef<number | undefined>(undefined);
   const inputRef = useRef<HTMLInputElement>(null);
   const narrow = useNarrow();
 
   const notify = useCallback((text: string, tone: "ok" | "error" = "ok") => {
     setToast({ text, tone });
-    window.setTimeout(() => setToast(null), 2600);
+    window.clearTimeout(toastTimer.current);
+    toastTimer.current = window.setTimeout(() => setToast(null), 2600);
   }, []);
 
   const runSearch = useCallback(async (q: string, p: Platform | null) => {
+    // 只认最后一次搜索的结果：前一次慢了、后返回，也不会盖掉后一次
+    const id = ++searchId.current;
     const trimmed = q.trim();
     setQuery(trimmed);
     setSelected(null);
+    setError("");
     if (!trimmed) {
       setData(null);
+      setLoading(false);
       return;
     }
     setLoading(true);
-    setError("");
     try {
       const args: Record<string, unknown> = { query: trimmed, limit: 50 };
       if (p) args.platform = p;
-      setData(await callTool<SearchResponse>("search_videos", args));
+      const result = await callTool<SearchResponse>("search_videos", args);
+      if (id === searchId.current) setData(result);
     } catch (e) {
-      setError((e as Error).message);
-      setData(null);
+      if (id === searchId.current) {
+        setError((e as Error).message);
+        setData(null);
+      }
     } finally {
-      setLoading(false);
+      if (id === searchId.current) setLoading(false);
     }
   }, []);
 
-  useEffect(() => {
-    start((theme) => document.documentElement.setAttribute("data-theme", theme)).then((s) => {
-      if (s.theme) document.documentElement.setAttribute("data-theme", s.theme);
-      if (s.height) document.getElementById("root")!.style.height = `${s.height}px`;
-      setMode(s.mode);
-      callTool<Overview>("library_overview", {}).then(setOverview, (e: Error) => setError(e.message));
-      const init = s.initial;
-      if (!init?.query) return;
+  const applyWorkbench = useCallback(
+    (init: WorkbenchStart) => {
       setInput(init.query);
       const p = (init.platform as Platform | null | undefined) ?? null;
       setPlatform(p);
       if (init.search) {
         // 助手打开面板时已经搜过，直接显示，不再请求一次
+        searchId.current += 1;
         setQuery(init.query);
+        setSelected(null);
+        setError("");
+        setLoading(false);
         setData(init.search);
       } else {
         runSearch(init.query, p);
       }
+    },
+    [runSearch],
+  );
+
+  useEffect(() => {
+    const setHeight = (h: number) => (document.getElementById("root")!.style.height = `${h}px`);
+    onLaterWorkbench(applyWorkbench);
+    start((theme) => document.documentElement.setAttribute("data-theme", theme), setHeight).then((s) => {
+      if (s.theme) document.documentElement.setAttribute("data-theme", s.theme);
+      if (s.height) setHeight(s.height);
+      setMode(s.mode);
+      callTool<Overview>("library_overview", {}).then(setOverview, (e: Error) => setError(e.message));
+      if (s.initial?.query) applyWorkbench(s.initial);
     });
-  }, [runSearch]);
+  }, [applyWorkbench]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "/" && document.activeElement !== inputRef.current) {
+      if (e.key === "Escape") setManualCopy(null);
+      const el = document.activeElement;
+      const typing = el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement;
+      if (e.key === "/" && !typing && !e.metaKey && !e.ctrlKey && !e.altKey) {
         e.preventDefault();
         inputRef.current?.focus();
       }
@@ -125,7 +148,13 @@ export function AppShell() {
               value={input}
               onChange={(e) => setInput(e.target.value)}
               onCompositionStart={() => (composing.current = true)}
-              onCompositionEnd={() => (composing.current = false)}
+              // Safari里compositionend先于回车的keydown：晚一拍再复位
+              onCompositionEnd={() => setTimeout(() => (composing.current = false), 0)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && (e.nativeEvent.isComposing || e.keyCode === 229)) {
+                  composing.current = true;
+                }
+              }}
               placeholder="搜一个具体的词，比如「进面」「申论」"
               aria-label="搜索词"
               className="h-10 min-w-0 flex-1 bg-transparent text-[15px] outline-none"
@@ -206,7 +235,7 @@ export function AppShell() {
       </footer>
 
       {manualCopy !== null && (
-        <div className="fixed inset-0 z-20 flex items-center justify-center bg-black/40 p-4" role="dialog" aria-label="手动复制">
+        <div className="fixed inset-0 z-20 flex items-center justify-center bg-black/40 p-4" role="dialog" aria-modal="true" aria-label="手动复制">
           <div className="w-full max-w-lg rounded-xl bg-bg p-4 shadow-xl">
             <p className="mb-2 text-[13px] text-muted">这里不允许直接写剪贴板。文字已经选中，按 ⌘C 复制：</p>
             <textarea
@@ -227,8 +256,8 @@ export function AppShell() {
       {toast && (
         <div
           role="status"
-          className={`fixed bottom-10 left-1/2 -translate-x-1/2 rounded-lg px-4 py-2 text-[13px] text-white shadow-lg ${
-            toast.tone === "ok" ? "bg-ok" : "bg-danger"
+          className={`fixed bottom-10 left-1/2 -translate-x-1/2 rounded-lg px-4 py-2 text-[13px] shadow-lg ${
+            toast.tone === "ok" ? "bg-ok text-on-ok" : "bg-danger text-on-ok"
           }`}
         >
           {toast.text}

@@ -18,26 +18,26 @@ function ResultCard({
       <button
         type="button"
         onClick={onSelect}
-        aria-current={selected}
+        aria-current={selected ? "true" : undefined}
         className={`w-full border-b border-line px-4 py-3 text-left transition ${
           selected ? "bg-accent-soft" : "hover:bg-panel"
         }`}
       >
-        <div className="flex items-baseline gap-2 text-[12px] text-muted">
+        <span className="flex items-baseline gap-2 text-[12px] text-muted">
           <span className="font-medium text-fg">{item.platform_name}</span>
           {item.creator && <span className="truncate">{item.creator}</span>}
           {item.published && <span className="shrink-0">{item.published}</span>}
           {!item.has_transcript && <span className="shrink-0">· 无逐字稿</span>}
-        </div>
-        <div className="mt-0.5 line-clamp-2 font-medium leading-6">{item.title || "（无标题）"}</div>
-        <ul className="mt-1.5 space-y-1">
+        </span>
+        <span className="mt-0.5 line-clamp-2 block font-medium leading-6">{item.title || "（无标题）"}</span>
+        <span className="mt-1.5 block space-y-1">
           {item.hits.map((hit) => (
-            <li key={hit.source} className="flex gap-2 text-[13px] leading-6 text-muted">
+            <span key={hit.source} className="flex gap-2 text-[13px] leading-6 text-muted">
               <SourceTag source={hit.source} />
               <span className="line-clamp-2 min-w-0">{highlight(hit.snippet, query)}</span>
-            </li>
+            </span>
           ))}
-        </ul>
+        </span>
       </button>
     </li>
   );

@@ -1,0 +1,16 @@
+[
+  {"name": "普通命中", "text": "今年贵州省考进面分数", "query": "贵州省考", "count": 1},
+  {"name": "字幕在词中间换行", "text": "今年贵州\n省考的进面", "query": "贵州省考", "count": 1},
+  {"name": "两个换行是段落，不连起来", "text": "贵州\n\n省考", "query": "贵州省考", "count": 0},
+  {"name": "英文之间的换行算空格", "text": "AI\nTools", "query": "ai tools", "count": 1},
+  {"name": "全角数字和字母", "text": "２０２４年ＡＢ卷", "query": "2024年ab卷", "count": 1},
+  {"name": "大小写", "text": "GPT和gpt", "query": "Gpt", "count": 2},
+  {"name": "前面有emoji", "text": "🔥🔥贵州省考🔥省考", "query": "省考", "count": 2},
+  {"name": "省略号展开", "text": "等等…然后", "query": ".", "count": 3},
+  {"name": "连写字母展开", "text": "ﬀ", "query": "f", "count": 2},
+  {"name": "多个空格压成一个", "text": "申论   大作文", "query": "申论 大作文", "count": 1},
+  {"name": "全角空格", "text": "申论　大作文", "query": "申论 大作文", "count": 1},
+  {"name": "制表和不常见空白", "text": "申论\u001f大作文", "query": "申论 大作文", "count": 1},
+  {"name": "相邻重复不重叠计数", "text": "考考考考", "query": "考考", "count": 2},
+  {"name": "没有命中", "text": "行测", "query": "申论", "count": 0}
+]

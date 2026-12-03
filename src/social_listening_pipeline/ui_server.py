@@ -15,6 +15,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import resources
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from . import mcp_server
 
@@ -72,6 +73,9 @@ def make_handler(server: mcp_server.Server, port_holder: dict, token: str):
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Referrer-Policy", "no-referrer")
+            # 不许别的网页把它嵌进框里（WorkBuddy面板不走这个服务，不受影响）
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
             self.end_headers()
             self.wfile.write(body)
 
@@ -83,7 +87,7 @@ def make_handler(server: mcp_server.Server, port_holder: dict, token: str):
             if not self._host_ok():
                 self._send(HTTPStatus.FORBIDDEN, b"forbidden", "text/plain")
                 return
-            if self.path in ("/", "/index.html"):
+            if urlsplit(self.path).path in ("/", "/index.html"):
                 self._send(HTTPStatus.OK, browser_page(token).encode("utf-8"),
                            "text/html; charset=utf-8")
                 return

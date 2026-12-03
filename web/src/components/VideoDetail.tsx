@@ -21,7 +21,7 @@ interface FindResponse {
 type Tab = "quotes" | "transcript" | "comments" | "info";
 const MAX_TRANSCRIPT_PAGES = 20; // 每页3万字，够读完最长的逐字稿
 
-async function loadVideo(platform: string, videoId: string): Promise<Detail> {
+async function loadVideo(platform: string, videoId: string, alive: () => boolean): Promise<Detail> {
   const first = await callTool<Detail>("get_video", {
     platform,
     video_id: videoId,
@@ -30,7 +30,8 @@ async function loadVideo(platform: string, videoId: string): Promise<Detail> {
   });
   let t = first.transcript;
   let pages = 1;
-  while (t && t.next_offset != null && pages < MAX_TRANSCRIPT_PAGES) {
+  // 已经切到别的视频就不再往下拉
+  while (t && t.next_offset != null && pages < MAX_TRANSCRIPT_PAGES && alive()) {
     const more = await callTool<Detail>("get_video", {
       platform,
       video_id: videoId,
@@ -73,7 +74,7 @@ export function VideoDetail({
     setError("");
     setActive(0);
     Promise.all([
-      loadVideo(platform, videoId),
+      loadVideo(platform, videoId, () => live),
       query.trim()
         ? callTool<FindResponse>("find_in_video", {
             platform,
@@ -173,7 +174,9 @@ export function VideoDetail({
             .map((t) => (
               <button
                 key={t.key}
+                id={`tab-${t.key}`}
                 role="tab"
+                aria-controls="detail-panel"
                 aria-selected={tab === t.key}
                 onClick={() => setTab(t.key)}
                 className={`border-b-2 pb-2 ${
@@ -186,7 +189,12 @@ export function VideoDetail({
         </nav>
       </header>
 
-      <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
+      <div
+        id="detail-panel"
+        role="tabpanel"
+        aria-labelledby={`tab-${tab}`}
+        className="min-h-0 flex-1 overflow-y-auto px-5 py-4"
+      >
         {tab === "quotes" && found && (
           <QuoteList found={found} query={query} onCopy={copyQuote} onShare={canSendToChat() ? shareQuote : undefined} />
         )}

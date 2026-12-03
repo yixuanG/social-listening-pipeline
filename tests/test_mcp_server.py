@@ -409,3 +409,32 @@ def test_workbench_tool_and_resource_are_linked(library):
     missing = rpc(library, {"jsonrpc": "2.0", "id": 4, "method": "resources/read",
                             "params": {"uri": "ui://other"}})
     assert missing["error"]["code"] == -32602
+
+
+@pytest.mark.parametrize("args,expected", [
+    ({"platform": "weibo"}, "不认识的平台"),
+    ({"query": 3}, "要是文字"),
+    ({"topic": "x"}, "不支持参数"),
+])
+def test_open_workbench_validates_arguments(library, args, expected):
+    assert expected in error_text(library, "open_workbench", args)
+
+
+def test_open_workbench_blank_query_and_platform_filter(library):
+    blank = library.call_tool("open_workbench", {"query": "   "})["structuredContent"]
+    assert blank["search"] is None
+    only = library.call_tool("open_workbench", {"query": "贵州省考", "platform": "xiaohongshu"})
+    found = only["structuredContent"]["search"]
+    assert found["matched_videos"] == 1 and found["results"][0]["platform"] == "xiaohongshu"
+
+
+def test_missing_page_is_a_protocol_error(library, monkeypatch):
+    from social_listening_pipeline import mcp_server
+
+    def missing():
+        raise mcp_server._RpcError(-32603, "界面文件ui/index.html还没构建")
+
+    monkeypatch.setattr(mcp_server, "_workbench_html", missing)
+    reply = rpc(library, {"jsonrpc": "2.0", "id": 1, "method": "resources/read",
+                          "params": {"uri": mcp_server.UI_URI}})
+    assert reply["error"]["code"] == -32603 and "构建" in reply["error"]["message"]

@@ -40,40 +40,88 @@ const CONNECT_TIMEOUT_MS = 5000;
 const FIRST_RESULT_WAIT_MS = 1500;
 const DEFAULT_PANEL_HEIGHT = 640;
 
-/** 优先用结构化结果；宿主没透传时退回解析文本（MCP服务两样都给）。 */
+/** 优先用结构化结果；宿主没透传时退回解析文本（大多数工具的文本就是同一份JSON）。 */
 function unwrap<T>(result: ToolResult): T {
   if (result.isError) {
     throw new Error(result.content?.find((c) => c.type === "text")?.text ?? "出错了");
   }
-  if (result.structuredContent !== undefined) return result.structuredContent as T;
+  if (result.structuredContent != null) return result.structuredContent as T;
   const text = result.content?.find((c) => c.type === "text")?.text;
-  if (text) return JSON.parse(text) as T;
+  if (text) {
+    try {
+      return JSON.parse(text) as T;
+    } catch {
+      throw new Error("宿主没有转来结构化结果");
+    }
+  }
   throw new Error("没有收到结果");
 }
 
-export async function start(onTheme: (t: "light" | "dark") => void): Promise<Startup> {
+function inputToStart(args: unknown): WorkbenchStart | null {
+  const a = (args ?? {}) as { query?: unknown; platform?: unknown };
+  if (typeof a.query !== "string" || !a.query.trim()) return null;
+  return { query: a.query, platform: typeof a.platform === "string" ? a.platform : null };
+}
+
+let startPromise: Promise<Startup> | null = null;
+let laterResult: ((start: WorkbenchStart) => void) | null = null;
+
+/** 面板开着时，助手又调了一次open_workbench：把新的搜索交给页面。 */
+export function onLaterWorkbench(cb: (start: WorkbenchStart) => void): void {
+  laterResult = cb;
+}
+
+/** 只启动一次（React开发模式会挂载两次）。 */
+export function start(
+  onTheme: (t: "light" | "dark") => void,
+  onHeight: (h: number) => void,
+): Promise<Startup> {
+  startPromise ??= doStart(onTheme, onHeight);
+  return startPromise;
+}
+
+async function doStart(
+  onTheme: (t: "light" | "dark") => void,
+  onHeight: (h: number) => void,
+): Promise<Startup> {
   const fromUrl = new URLSearchParams(location.search).get("q") ?? "";
   const browserStart = { mode: "browser" as const, initial: fromUrl ? { query: fromUrl } : null };
   if (meta("cpipe-mode") === "browser") return browserStart;
 
   // 面板里会自己调整高度：双栏各自滚动，不让宿主按内容撑高
   const candidate = new App({ name: "短视频资料库", version: "0.1.0" }, {}, { autoResize: false });
+  // 工具参数（toolinput）通常先到，带首屏结果的toolresult后到。以toolresult为准，
+  // 等不到才用参数自己搜。面板打开以后再来的toolresult交给onLaterWorkbench。
+  let fromInput: WorkbenchStart | null = null;
+  let settled = false;
   let resolveFirst: (v: WorkbenchStart | null) => void = () => {};
   const first = new Promise<WorkbenchStart | null>((resolve) => (resolveFirst = resolve));
   // 一定要在connect之前挂上：首个通知可能在握手时就到
   candidate.addEventListener("toolinput", (params) => {
-    const q = (params.arguments as { query?: unknown } | undefined)?.query;
-    if (typeof q === "string" && q) resolveFirst({ query: q });
+    fromInput = inputToStart(params.arguments) ?? fromInput;
   });
   candidate.addEventListener("toolresult", (params) => {
+    let value: WorkbenchStart | null = null;
     try {
-      resolveFirst(unwrap<WorkbenchStart>(params as ToolResult));
+      value = unwrap<WorkbenchStart>(params as ToolResult);
     } catch {
-      resolveFirst(null);
+      value = null; // 解析不了就保留参数里的搜索词
+    }
+    const merged = value?.query ? value : fromInput;
+    if (!settled) {
+      settled = true;
+      resolveFirst(merged);
+    } else if (merged) {
+      laterResult?.(merged);
     }
   });
   candidate.addEventListener("hostcontextchanged", (ctx) => {
     if (ctx.theme) onTheme(ctx.theme);
+    const h = panelHeight(ctx.containerDimensions);
+    if (h) {
+      onHeight(h);
+      candidate.sendSizeChanged({ height: h }).catch(() => {});
+    }
   });
   try {
     await Promise.race([
@@ -81,19 +129,29 @@ export async function start(onTheme: (t: "light" | "dark") => void): Promise<Sta
       new Promise((_, reject) => setTimeout(() => reject(new Error("timeout")), CONNECT_TIMEOUT_MS)),
     ]);
   } catch {
-    return browserStart; // 不在MCP宿主里（比如 npm run dev 直接打开）
+    candidate.close().catch(() => {});
+    return browserStart; // 不在MCP宿主里（比如直接打开了构建出来的文件）
   }
   app = candidate;
   mode = "panel";
   const ctx = candidate.getHostContext();
-  const dims = ctx?.containerDimensions as { height?: number; maxHeight?: number } | undefined;
-  const height = dims?.height ?? dims?.maxHeight ?? DEFAULT_PANEL_HEIGHT;
+  const height = panelHeight(ctx?.containerDimensions) ?? DEFAULT_PANEL_HEIGHT;
   candidate.sendSizeChanged({ height }).catch(() => {});
   const initial = await Promise.race([
     first,
-    new Promise<null>((resolve) => setTimeout(() => resolve(null), FIRST_RESULT_WAIT_MS)),
+    new Promise<WorkbenchStart | null>((resolve) =>
+      setTimeout(() => {
+        settled = true;
+        resolve(fromInput);
+      }, FIRST_RESULT_WAIT_MS),
+    ),
   ]);
   return { mode, initial, theme: ctx?.theme, height };
+}
+
+function panelHeight(dims: unknown): number | undefined {
+  const d = dims as { height?: number; maxHeight?: number } | undefined;
+  return d?.height ?? d?.maxHeight;
 }
 
 export async function callTool<T>(name: string, args: Record<string, unknown>): Promise<T> {

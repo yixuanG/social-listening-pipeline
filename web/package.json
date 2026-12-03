@@ -5,9 +5,9 @@
   "type": "module",
   "description": "检索界面：浏览器里和WorkBuddy面板里用同一份页面。构建产物是 src/social_listening_pipeline/ui/index.html",
   "scripts": {
-    "dev": "vite",
     "build": "tsc --noEmit && vite build",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/*.test.ts"
   },
   "dependencies": {
     "@modelcontextprotocol/ext-apps": "2.1.0",

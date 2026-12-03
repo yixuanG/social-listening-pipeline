@@ -78,8 +78,9 @@ uv run cpipe ui --config /path/to/config.toml --port 8766
 **改界面的贡献者：** 源码在`web/`（React + TypeScript + Tailwind），构建产物`src/social_listening_pipeline/ui/index.html`要一起提交，这样用的人不用装Node。
 
 ```bash
-cd web && npm ci && npm run build      # 改完源码后重新构建
-npm run dev                            # 开发时：另开一个 cpipe ui --no-open，页面接口会转给它
+cd web && npm ci        # 第一次
+npm run build           # 改完源码后重新构建；开着的 cpipe ui 页面刷新一下就是新的
+npm test                # 页面高亮和后端检索的对拍用例
 ```
 
 合并前的自动检查会重新构建一次，和提交的文件对不上就会失败。
