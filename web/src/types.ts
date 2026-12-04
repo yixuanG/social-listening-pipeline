@@ -36,6 +36,8 @@ export interface SearchResponse {
   lead_only_videos: number;
   by_platform: Record<string, number>;
   returned: number;
+  offset: number;
+  next_offset: number | null;
   note: string;
   results: SearchResultItem[];
 }
