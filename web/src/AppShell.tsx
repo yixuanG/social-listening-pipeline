@@ -107,6 +107,7 @@ export function AppShell() {
       if (init.search) {
         // 助手打开面板时已经搜过，直接显示，不再请求一次
         id = ++searchId.current;
+        setLoadingMore(false);
         setQuery(init.query);
         setSelected(null);
         setError("");
@@ -118,6 +119,7 @@ export function AppShell() {
       } else {
         // 只让打开某条视频、没给搜索词：清掉上一次的结果，免得左边还是旧列表
         id = ++searchId.current;
+        setLoadingMore(false);
         setQuery("");
         setError("");
         setLoading(false);
