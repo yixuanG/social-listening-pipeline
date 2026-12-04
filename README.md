@@ -118,7 +118,7 @@ uv run cpipe mcp --config /path/to/config.toml --print-config   # 指定另一�
 
 ### 在WorkBuddy里做选题（抖音口播）
 
-`integrations/workbuddy/douyin-topic-assistant/`是一个WorkBuddy技能：在对话里说「帮我想几个贵州省考的选题」「同行都在讲进面什么」「给这个选题起几个标题、写个开头」「出个脚本大纲」，WorkBuddy的AI会先查资料库，再按技能里的格式出：
+`integrations/workbuddy/social-topic-assistant/`是一个WorkBuddy技能：在对话里说「帮我想几个贵州省考的选题」「同行都在讲进面什么」「给这个选题起几个标题、写个开头」「出个脚本大纲」，WorkBuddy的AI会先查资料库，再按技能里的格式出：
 
 | 叫法 | 产出 |
 |---|---|
@@ -134,7 +134,7 @@ uv run cpipe mcp --config /path/to/config.toml --print-config   # 指定另一�
 安装：先按上一节接好MCP服务，再把技能文件夹复制进WorkBuddy：
 
 ```bash
-cp -R integrations/workbuddy/douyin-topic-assistant ~/.workbuddy/skills/
+cp -R integrations/workbuddy/social-topic-assistant ~/.workbuddy/skills/
 ```
 
 新开一个对话就能用。完整的演示步骤（从「最近做什么」到脚本大纲、核对原话、整理成文档）见[docs/选题助手演示.md](docs/选题助手演示.md)。
