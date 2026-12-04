@@ -99,6 +99,16 @@ uv run cpipe mcp --config /path/to/config.toml --print-config   # 指定另一�
 
 第二步，把打印出来的`social-listening`那一段加进助手的MCP配置。WorkBuddy在`~/.workbuddy/mcp.json`的`mcpServers`里，Claude Desktop在`claude_desktop_config.json`里。改完重启助手，或在它的MCP设置里刷新。
 
+WorkBuddy桌面应用：如果对话里报`MCP server social-listening is unavailable; tool catalog unavailable`（设置里却显示已就绪），在`social-listening`那一段里加一行`"connection_origin": "environment"`，然后完全退出WorkBuddy（⌘Q）再打开。这一行让每个对话自己拉起服务，不经过应用后台那层执行器；在这台机器上，那层执行器对自定义的stdio服务一直报不可用，原因在应用内部。加这一行不用重新批准。
+
+```json
+"social-listening": {
+  "command": "…/.venv/bin/python",
+  "args": ["-m", "social_listening_pipeline.cli", "mcp", "--config", "…/config.toml"],
+  "connection_origin": "environment"
+}
+```
+
 助手能用的工具：
 
 | 工具 | 做什么 |
