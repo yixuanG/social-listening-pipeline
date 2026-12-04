@@ -1,5 +1,5 @@
 ---
-name: douyin-topic-assistant
+name: social-topic-assistant
 description: 抖音口播短视频的选题助手：用本地短视频资料库（social-listening MCP服务）里同行的视频、逐字稿和评论，做同行盘点、选题卡、标题和开头钩子、脚本大纲，每条都带出处。当用户说「帮我想选题」「最近做什么内容」「同行都在讲什么」「这个话题怎么做」「起几个标题」「写个开头」「出个脚本大纲」「观众都在问什么」时使用。
 ---
 

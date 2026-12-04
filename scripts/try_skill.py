@@ -26,7 +26,7 @@ from social_listening_pipeline import config as config_mod
 from social_listening_pipeline import mcp_server
 
 REPO = Path(__file__).resolve().parent.parent
-DEFAULT_SKILL = REPO / "integrations" / "workbuddy" / "douyin-topic-assistant" / "SKILL.md"
+DEFAULT_SKILL = REPO / "integrations" / "workbuddy" / "social-topic-assistant" / "SKILL.md"
 MAX_TOOL_ROUNDS = 12  # 一轮对话里最多连着调多少次工具
 RESULT_PREVIEW = 600  # 记录里每个工具结果留多少字
 

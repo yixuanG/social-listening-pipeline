@@ -477,7 +477,7 @@ def test_skill_only_mentions_tools_and_fields_that_exist(library):
     from pathlib import Path
 
     skill = (Path(__file__).parent.parent / "integrations" / "workbuddy"
-             / "douyin-topic-assistant" / "SKILL.md").read_text(encoding="utf-8")
+             / "social-topic-assistant" / "SKILL.md").read_text(encoding="utf-8")
     brief = call(library, "topic_brief", {"query": "贵州省考"})
     known = {t["name"] for t in TOOLS} | set(brief) | set(brief["top_videos"][0])
     known |= {p for t in TOOLS for p in t["inputSchema"]["properties"]}
