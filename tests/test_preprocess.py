@@ -71,3 +71,40 @@ def test_extract_caption_uses_only_known_fields(platform, raw):
 def test_extract_caption_from_local_manifest(platform, fields, expected):
     raw = {"local_file": "/fixtures/example.mp4", "manifest": {"file": "example.mp4", **fields}}
     assert extract_caption(platform, raw) == expected
+
+
+def test_offsets_agree_with_normalize_text_and_point_into_original():
+    import json
+    import random
+    from pathlib import Path
+
+    from social_listening_pipeline.preprocess import normalize_with_offsets
+
+    cases = json.loads((Path(__file__).parent.parent / "web" / "test"
+                        / "normalize-cases.json").read_text(encoding="utf-8"))
+    texts = [c["text"] for c in cases]
+    alphabet = "贵州省考申论ABCabc１２３ \n\n\t　…ﬀ🔥？?，,"
+    rng = random.Random(7)
+    texts += ["".join(rng.choice(alphabet) for _ in range(rng.randint(0, 30))) for _ in range(500)]
+    for text in texts:
+        mapped = normalize_with_offsets(text)
+        assert mapped is not None, text
+        normalized, starts, ends = mapped
+        assert normalized == normalize_text(text)
+        assert len(starts) == len(ends) == len(normalized)
+        assert all(0 <= a < b <= len(text) for a, b in zip(starts, ends, strict=True))
+        assert starts == sorted(starts)
+
+
+def test_offsets_give_up_on_combining_marks():
+    from social_listening_pipeline.preprocess import normalize_with_offsets
+
+    # e + 组合重音：整段NFKC会合成é，逐字做不会
+    assert normalize_with_offsets("café") is None
+
+
+def test_tidy_whitespace_keeps_original_characters():
+    from social_listening_pipeline.preprocess import tidy_whitespace
+
+    raw = "  2024贵州\n申论B卷，第三题\n\nAI  Tools "
+    assert tidy_whitespace(raw) == "2024贵州申论B卷，第三题 AI Tools"

@@ -8,7 +8,7 @@ import pytest
 
 from social_listening_pipeline import db
 from social_listening_pipeline.mcp_server import TOOLS, Server, serve
-from social_listening_pipeline.models import Comment
+from social_listening_pipeline.models import Comment, Creator, Transcript, Video
 
 # 2026-01-13 12:00 北京时间
 PUBLISHED = 1768276800
@@ -404,7 +404,7 @@ def test_open_workbench_returns_first_page_and_short_text(library):
     assert "检索面板" in text and "results" not in text
     assert result["_meta"]["ui"]["resourceUri"] == "ui://social-listening/workbench"
     empty = library.call_tool("open_workbench", {})["structuredContent"]
-    assert empty == {"query": "", "platform": None, "search": None}
+    assert empty == {"query": "", "platform": None, "search": None, "focus": None}
 
 
 def test_workbench_tool_and_resource_are_linked(library):
@@ -453,3 +453,224 @@ def test_missing_page_is_a_protocol_error(library, monkeypatch):
     reply = rpc(library, {"jsonrpc": "2.0", "id": 1, "method": "resources/read",
                           "params": {"uri": mcp_server.UI_URI}})
     assert reply["error"]["code"] == -32603 and "构建" in reply["error"]["message"]
+
+
+def test_topic_brief_ranks_evidence_and_collects_questions(library, conn):
+    db.upsert_video(conn, Video("douyin", "d2", "https://d/d2", "贵州省考怎么选岗", likes=900,
+                                published_at=PUBLISHED))
+    db.replace_comments(conn, "douyin", "d2", [
+        Comment("douyin", "d2", "q1", "230分能进面吗？", likes=40),
+        Comment("douyin", "d2", "q2", "230分能进面吗?", likes=3),   # 同一个问题，只留一条
+        Comment("douyin", "d2", "q3", "说得好", likes=99),          # 不是提问
+        Comment("douyin", "d2", "q4", "咋办", likes=1),             # 太短
+    ])
+    conn.commit()
+    out = call(library, "topic_brief", {"query": "贵州省考"})
+    # 只在话题标签里出现的小红书笔记不算正文证据
+    assert out["evidence_videos"] == 2 and out["lead_only_videos"] == 1
+    assert [v["video_id"] for v in out["top_videos"]] == ["d2", "BV1"]
+    assert out["top_videos"][1]["opening"].startswith("开场寒暄")
+    assert out["top_videos"][0]["opening"] is None  # 没有逐字稿
+    assert [q["question"] for q in out["audience_questions"]] == ["230分能进面吗？"]
+    assert out["audience_questions"][0]["likes"] == 40
+    assert [c["creator"] for c in out["creators"]] == ["贵州公考"]
+    assert out["unknown_creator_videos"] == 1  # 不知道博主的不进排行，单独计数
+    assert out["by_month"] == {"2026-01": 2}
+    assert out["by_platform"] == {"B站": 1, "抖音": 1}
+
+
+def test_topic_brief_limits_and_empty(library):
+    out = call(library, "topic_brief", {"query": "贵州省考", "top_videos": 1, "questions": 0})
+    assert len(out["top_videos"]) == 1 and out["audience_questions"] == []
+    none = call(library, "topic_brief", {"query": "不存在的词"})
+    assert none["evidence_videos"] == 0 and "换更短" in none["note"]
+    assert "不能为空" in error_text(library, "topic_brief", {"query": "  "})
+
+
+def test_skill_only_mentions_tools_and_fields_that_exist(library, conn):
+    import re
+    from pathlib import Path
+
+    # 放一条观众提问，好让提问的字段也算进「存在的字段」
+    db.replace_comments(conn, "bilibili", "BV1", [
+        Comment("bilibili", "BV1", "q", "资料分析怎么提速啊", likes=3)])
+    conn.commit()
+
+    skill = (Path(__file__).parent.parent / "integrations" / "workbuddy"
+             / "social-topic-assistant" / "SKILL.md").read_text(encoding="utf-8")
+    brief = call(library, "topic_brief", {"query": "贵州省考"})
+    known = {t["name"] for t in TOOLS} | set(brief) | set(brief["top_videos"][0])
+    known |= {p for t in TOOLS for p in t["inputSchema"]["properties"]}
+    known |= set(brief["audience_questions"][0])
+    found = call(library, "find_in_video",
+                 {"platform": "bilibili", "video_id": "BV1", "query": "贵州省考"})
+    known |= set(found) | set(found["hits"][0])
+    mentioned = set(re.findall(r"`([a-z][a-z_]+)`", skill))
+    assert mentioned - known == set()
+
+
+@pytest.mark.parametrize("text,areas", [
+    ("资料分析一篇做八九分钟，怎么提速", ["行测·资料分析", "备考规划"]),
+    ("申论归纳概括写不写总括词", ["申论·归纳概括"]),
+    ("申论到底怎么学", ["申论（总体）"]),
+    ("230分能进面吗", ["选岗和考情"]),
+    ("要是能上岸你怎么不考", []),
+    ("结构化面试怎么答", ["面试"]),
+    ("资料分析一篇做几分钟", ["行测·资料分析"]),     # 几分钟不是分数
+    ("今年招录计划出了吗", ["选岗和考情"]),          # 招录计划不是备考计划
+    ("进面概率大吗", ["选岗和考情"]),                # 概率不一定是数量关系
+    ("华图和贵鲸报班选哪个", ["选岗和考情"]),
+    ("概括一下考情", []),
+    ("数资怎么提速", ["行测·数量关系", "行测·资料分析", "备考规划"]),
+])
+def test_exam_areas(text, areas):
+    from social_listening_pipeline.mcp_server import exam_areas
+
+    assert exam_areas(text) == areas
+
+
+def test_topic_brief_short_videos_skip_compilations(library, conn):
+    db.upsert_video(conn, Video("bilibili", "BV9", "https://b/BV9", "【全108集】贵州省考系统课",
+                                likes=99999, duration_seconds=60))
+    db.upsert_video(conn, Video("douyin", "d3", "https://d/d3", "贵州省考申论讲解",
+                                likes=10, duration_seconds=1200))
+    conn.commit()
+    everything = call(library, "topic_brief", {"query": "贵州省考"})
+    assert everything["top_videos"][0]["video_id"] == "BV9"
+    assert everything["top_videos"][0]["compilation"] is True
+    short = call(library, "topic_brief", {"query": "贵州省考", "max_minutes": 5})
+    ids = [v["video_id"] for v in short["top_videos"]]
+    assert ids == ["BV1"]  # 合集和超长的去掉；BV1时长不详，照常算
+
+
+def test_topic_brief_question_dedupe_keeps_most_liked(library, conn):
+    db.replace_comments(conn, "bilibili", "BV1", [
+        Comment("bilibili", "BV1", "a", "资料分析怎么提速啊", likes=None),
+        Comment("bilibili", "BV1", "b", "资料分析怎么提速啊？", likes=2),
+        Comment("bilibili", "BV1", "c", "资料分析怎么提速啊?", likes=80),
+        Comment("bilibili", "BV1", "d", "申论怎么学才好呢", likes=0),
+        Comment("bilibili", "BV1", "e", "大作文怎么开头比较好", likes=None),
+    ])
+    conn.commit()
+    out = call(library, "topic_brief", {"query": "贵州省考"})
+    qs = [(q["question"], q["likes"]) for q in out["audience_questions"]]
+    assert qs == [
+        ("资料分析怎么提速啊?", 80), ("申论怎么学才好呢", 0), ("大作文怎么开头比较好", None),
+    ]
+    assert out["questions_total"] == 3
+    assert out["questions_by_area"] == {
+        "行测·资料分析": 1, "申论·大作文": 1, "申论（总体）": 1, "备考规划": 1,
+    }
+    # 不带评论者昵称；出处字段够写引用、够打开面板
+    assert all(set(q) == {"question", "likes", "areas", "under_video", "url", "platform_name",
+                          "platform", "video_id", "creator", "published"}
+               for q in out["audience_questions"])
+    assert out["audience_questions"][0]["video_id"] == "BV1"
+
+
+def test_topic_brief_keeps_same_question_on_each_platform(library, conn):
+    db.upsert_video(conn, Video("douyin", "d9", "https://d/d9", "贵州省考申论讲解"))
+    db.replace_comments(conn, "bilibili", "BV1", [
+        Comment("bilibili", "BV1", "a", "资料分析怎么提速啊", likes=7)])
+    db.replace_comments(conn, "douyin", "d9", [
+        Comment("douyin", "d9", "b", "资料分析怎么提速啊？", likes=900)])
+    conn.commit()
+    out = call(library, "topic_brief", {"query": "贵州省考"})
+    got = {(q["platform"], q["video_id"], q["likes"]) for q in out["audience_questions"]}
+    assert {("bilibili", "BV1", 7), ("douyin", "d9", 900)} <= got
+
+
+def test_topic_brief_counts_creators_by_account_not_name(library, conn):
+    for cid in ("u1", "u2"):
+        db.upsert_creator(conn, Creator("douyin", cid, "同名老师"), commit=False)
+    db.upsert_video(conn, Video("douyin", "n1", "https://d/n1", "贵州省考一", creator_id="u1"))
+    db.upsert_video(conn, Video("douyin", "n2", "https://d/n2", "贵州省考二", creator_id="u2"))
+    conn.commit()
+    out = call(library, "topic_brief", {"query": "贵州省考", "platform": "douyin"})
+    same = [c for c in out["creators"] if c["creator"] == "同名老师"]
+    assert [c["videos"] for c in same] == [1, 1]
+
+
+def test_topic_brief_platform_filter_and_lead_only_comments(library, conn):
+    db.upsert_video(conn, Video("douyin", "d4", "https://d/d4", "日常vlog"))
+    db.replace_comments(conn, "douyin", "d4", [
+        Comment("douyin", "d4", "x", "贵州省考怎么准备呀", likes=500),
+    ])
+    conn.commit()
+    out = call(library, "topic_brief", {"query": "贵州省考"})
+    # 只在评论里提到的视频是线索，它的评论不进观众提问
+    assert "d4" not in [v["video_id"] for v in out["top_videos"]]
+    assert all(q["url"] != "https://d/d4" for q in out["audience_questions"])
+    only = call(library, "topic_brief", {"query": "贵州省考", "platform": "bilibili"})
+    assert only["by_platform"] == {"B站": 1}
+
+
+def test_topic_brief_opening_truncated_and_bounds(library):
+    top = call(library, "topic_brief", {"query": "贵州省考"})["top_videos"][0]
+    assert top["opening"].endswith("…") and len(top["opening"]) == 121
+    for args, expected in [({"top_videos": 0}, "top_videos"), ({"questions": 51}, "questions"),
+                           ({"max_minutes": 0}, "max_minutes")]:
+        assert expected in error_text(library, "topic_brief", {"query": "贵州省考", **args})
+
+
+def test_open_workbench_can_focus_one_video(library):
+    result = library.call_tool("open_workbench", {"query": "申论", "platform": "bilibili",
+                                                   "video_id": "BV1"})
+    value = result["structuredContent"]
+    assert value["focus"]["video_id"] == "BV1" and value["platform"] is None
+    assert "详情" in result["content"][0]["text"]
+    assert "platform" in error_text(library, "open_workbench", {"video_id": "BV1"})
+    assert "库里没有" in error_text(library, "open_workbench",
+                                    {"platform": "bilibili", "video_id": "nope"})
+
+
+def test_find_in_video_quotes_original_text(library, conn):
+    db.upsert_video(conn, Video("douyin", "d5", "https://d/d5", "申论复盘2024贵州申论B卷，第三题"))
+    db.save_transcript(conn, Transcript("douyin", "d5", "大家好\n今天讲贵州\n申论B卷的第三题。",
+                                        "local", "m"))
+    conn.commit()
+    out = call(library, "find_in_video", {"platform": "douyin", "video_id": "d5",
+                                          "query": "申论b卷", "context_chars": 20})
+    excerpts = {h["source"]: h["excerpt"] for h in out["hits"]}
+    assert excerpts["标题"] == "申论复盘2024贵州申论B卷，第三题"  # 大写B、全角逗号照原样
+    assert excerpts["逐字稿"] == "大家好今天讲贵州申论B卷的第三题。"
+
+
+def test_short_douyin_compilation_titles_are_kept(library, conn):
+    db.upsert_video(conn, Video("douyin", "d6", "https://d/d6", "贵州省考高频易错成语合集",
+                                likes=500, duration_seconds=90))
+    db.upsert_video(conn, Video("bilibili", "BV7", "https://b/BV7", "贵州省考系统课",
+                                likes=900, duration_seconds=60))
+    conn.commit()
+    ids = [v["video_id"] for v in
+           call(library, "topic_brief", {"query": "贵州省考", "max_minutes": 5})["top_videos"]]
+    assert "d6" in ids and "BV7" not in ids
+
+
+def test_topic_brief_says_when_duration_filter_removed_everything(library, conn):
+    db.upsert_video(conn, Video("bilibili", "BV1", "https://b/BV1", "一个视频讲清楚贵州省考",
+                                duration_seconds=3600))
+    conn.commit()
+    out = call(library, "topic_brief", {"query": "贵州省考", "max_minutes": 5})
+    assert out["evidence_videos"] == 0 and "被max_minutes筛掉" in out["note"]
+    assert out["filtered_out_videos"] > 0
+
+
+def test_find_in_video_falls_back_when_offsets_cannot_map(library, conn):
+    db.upsert_video(conn, Video("douyin", "d7", "https://d/d7", "cafe\u0301申论讲解"))
+    conn.commit()
+    out = call(library, "find_in_video", {"platform": "douyin", "video_id": "d7",
+                                          "query": "申论"})
+    assert out["counts"] == {"标题": 1} and "申论" in out["hits"][0]["excerpt"]
+    # 映射不上时摘录被统一过写法，不能当原话
+    assert out["hits"][0]["verbatim"] is False
+    ok = call(library, "find_in_video",
+              {"platform": "bilibili", "video_id": "BV1", "query": "贵州省考"})
+    assert ok["hits"] and all(h["verbatim"] for h in ok["hits"])
+
+
+def test_open_workbench_focus_without_query(library):
+    value = library.call_tool("open_workbench", {"platform": "bilibili",
+                                                  "video_id": "BV1"})["structuredContent"]
+    assert value["query"] == "" and value["search"] is None
+    assert value["focus"]["video_id"] == "BV1"

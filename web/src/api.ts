@@ -20,6 +20,8 @@ export interface WorkbenchStart {
   query: string;
   platform?: string | null;
   search?: SearchResponse | null;
+  /** 直接打开这条视频的详情 */
+  focus?: { platform: string; video_id: string; title?: string } | null;
 }
 
 export interface Startup {
@@ -58,9 +60,13 @@ function unwrap<T>(result: ToolResult): T {
 }
 
 function inputToStart(args: unknown): WorkbenchStart | null {
-  const a = (args ?? {}) as { query?: unknown; platform?: unknown };
-  if (typeof a.query !== "string" || !a.query.trim()) return null;
-  return { query: a.query, platform: typeof a.platform === "string" ? a.platform : null };
+  const a = (args ?? {}) as { query?: unknown; platform?: unknown; video_id?: unknown };
+  const query = typeof a.query === "string" ? a.query : "";
+  const platform = typeof a.platform === "string" ? a.platform : null;
+  const focus =
+    platform && typeof a.video_id === "string" && a.video_id ? { platform, video_id: a.video_id } : null;
+  if (!query.trim() && !focus) return null;
+  return { query, platform: focus ? null : platform, focus };
 }
 
 let startPromise: Promise<Startup> | null = null;
@@ -103,13 +109,18 @@ async function doStart(
     fromInput = inputToStart(params.arguments) ?? fromInput;
   });
   candidate.addEventListener("toolresult", (params) => {
+    const failed = (params as ToolResult).isError === true;
     let value: WorkbenchStart | null = null;
-    try {
-      value = unwrap<WorkbenchStart>(params as ToolResult);
-    } catch {
-      value = null; // 解析不了就保留参数里的搜索词
+    if (!failed) {
+      try {
+        value = unwrap<WorkbenchStart>(params as ToolResult);
+      } catch {
+        value = null; // 宿主没转来结构化结果：用参数里的搜索词
+      }
     }
-    const merged = value?.query ? value : fromInput;
+    // 工具本身报错（比如视频不存在）时不退回参数，免得拿着错的视频编号去查
+    const merged = failed ? null : value?.query || value?.focus ? value : fromInput;
+    fromInput = null; // 每次结果用完就清掉，下一次调用不会误用这一次的参数
     if (!settled) {
       settled = true;
       resolveFirst(merged);

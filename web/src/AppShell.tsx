@@ -46,7 +46,7 @@ export function AppShell() {
     toastTimer.current = window.setTimeout(() => setToast(null), 2600);
   }, []);
 
-  const runSearch = useCallback(async (q: string, p: Platform | null) => {
+  const runSearch = useCallback(async (q: string, p: Platform | null): Promise<number> => {
     // 只认最后一次搜索的结果：前一次慢了、后返回，也不会盖掉后一次
     const id = ++searchId.current;
     setLoadingMore(false); // 上一次搜索还在加载的下一页作废，按钮跟着新结果走
@@ -57,7 +57,7 @@ export function AppShell() {
     if (!trimmed) {
       setData(null);
       setLoading(false);
-      return;
+      return id;
     }
     setLoading(true);
     try {
@@ -73,6 +73,7 @@ export function AppShell() {
     } finally {
       if (id === searchId.current) setLoading(false);
     }
+    return id;
   }, []);
 
   const loadMore = useCallback(async () => {
@@ -98,20 +99,42 @@ export function AppShell() {
   }, [data, loadingMore, platform, notify]);
 
   const applyWorkbench = useCallback(
-    (init: WorkbenchStart) => {
+    async (init: WorkbenchStart) => {
       setInput(init.query);
       const p = (init.platform as Platform | null | undefined) ?? null;
       setPlatform(p);
+      let id: number;
       if (init.search) {
         // 助手打开面板时已经搜过，直接显示，不再请求一次
-        searchId.current += 1;
+        id = ++searchId.current;
+        setLoadingMore(false);
         setQuery(init.query);
         setSelected(null);
         setError("");
         setLoading(false);
         setData(init.search);
+      } else if (init.query.trim()) {
+        // 用这次搜索自己的编号：等待期间来了新的请求，编号对不上就不再改视图
+        id = await runSearch(init.query, p);
       } else {
-        runSearch(init.query, p);
+        // 只让打开某条视频、没给搜索词：清掉上一次的结果，免得左边还是旧列表
+        id = ++searchId.current;
+        setLoadingMore(false);
+        setQuery("");
+        setError("");
+        setLoading(false);
+        setData(null);
+      }
+      // 等搜索的这段时间里用户又搜了别的，或者助手又打开了别的：不再改当前视图
+      if (id !== searchId.current) return;
+      if (init.focus) {
+        // 助手让面板直接打开某条视频（比如核对选题卡里引用的原话）
+        const f = init.focus;
+        const hit = init.search?.results.find((r) => r.platform === f.platform && r.video_id === f.video_id);
+        setQuery(init.query.trim());
+        setSelected(
+          hit ?? ({ platform: f.platform as Platform, video_id: f.video_id, title: f.title ?? "" } as SearchResultItem),
+        );
       }
     },
     [runSearch],
@@ -125,7 +148,7 @@ export function AppShell() {
       if (s.height) setHeight(s.height);
       setMode(s.mode);
       callTool<Overview>("library_overview", {}).then(setOverview, (e: Error) => setError(e.message));
-      if (s.initial?.query) applyWorkbench(s.initial);
+      if (s.initial?.query || s.initial?.focus) applyWorkbench(s.initial);
     });
   }, [applyWorkbench]);
 

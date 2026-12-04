@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import re
 import sqlite3
 import sys
 import tomllib
@@ -18,7 +19,7 @@ from typing import Any
 from . import config as config_mod
 from . import db, search
 from .models import PLATFORMS
-from .preprocess import extract_caption, normalize_text
+from .preprocess import extract_caption, normalize_text, normalize_with_offsets, tidy_whitespace
 
 SERVER_NAME = "social-listening-pipeline"
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
@@ -43,7 +44,8 @@ INSTRUCTIONS = f"""这是一个本地短视频资料库（B站、抖音、小红
 3. 要引用原话时，用find_in_video取这条视频里所有命中处的上下文，或用get_video读整篇逐字稿和评论。
 4. 回答时给出处：视频标题、平台、博主、发布日期和链接。{UNVERIFIED}
 5. 想知道库里有什么，用library_overview；按平台、批次、博主浏览用list_videos。
-6. 用户想自己翻看结果、看整篇逐字稿时，用open_workbench打开检索面板（可以带上搜索词）。"""
+6. 用户想自己翻看结果、看整篇逐字稿时，用open_workbench打开检索面板（可以带上搜索词）。
+7. 做选题、同行盘点、想标题和开头时，先用topic_brief拿到一个话题的全貌（谁做过、哪些数据好、开头怎么说、观众在评论里问什么），再按需读具体视频。"""
 
 _PLATFORM_PROP = {
     "type": "string",
@@ -159,19 +161,50 @@ TOOLS: list[dict[str, Any]] = [
         "title": "打开检索面板",
         "description": (
             "打开可视化检索面板，让用户自己翻结果、看逐字稿、复制原话和出处。"
-            "用户想自己看、想浏览更多结果或要求「打开面板/界面」时用；只需要回答问题时直接用search_videos。"
-            "给了query会预先搜好。"
+            "用户想自己看、想浏览更多结果、想核对某条视频的原话，或要求「打开面板/界面」时用；"
+            "只需要回答问题时直接用search_videos。给了query会预先搜好；"
+            "再给platform和video_id会直接打开那条视频的详情，命中处高亮。"
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "query": {"type": "string", "description": "预先搜的词，可不填"},
                 "platform": _PLATFORM_PROP,
+                "video_id": {"type": "string",
+                             "description": "直接打开这条视频的详情（要同时给platform）"},
             },
             "additionalProperties": False,
         },
         "annotations": _READ_ONLY,
         "_meta": UI_TOOL_META,
+    },
+    {
+        "name": "topic_brief",
+        "title": "话题全貌（做选题用）",
+        "description": (
+            "一次拿到一个话题在库里的全貌，给选题、同行盘点、标题和开头参考用："
+            "讲到这个词的视频按点赞排序（含博主、日期、时长、逐字稿开头一段）、做过这个话题的博主、"
+            "按月份的发布数量、这些视频评论区里观众提的问题（按点赞排序）。"
+            "视频和提问都标了属于考试的哪一块（行测各模块、申论各题型、面试、备考规划、选岗考情），"
+            "并按块统计提问数。全部由程序统计，带出处。只认字面，换几个具体说法分别调用效果更好。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "话题词，按字面匹配，例如「进面」「申论」"},
+                "platform": _PLATFORM_PROP,
+                "top_videos": {"type": "integer", "minimum": 1, "maximum": 30, "default": 10,
+                               "description": "列出多少条点赞最高的视频"},
+                "questions": {"type": "integer", "minimum": 0, "maximum": 50, "default": 15,
+                              "description": "列出多少条观众提问"},
+                "max_minutes": {"type": "integer", "minimum": 1, "maximum": 600,
+                                "description": "只看不超过这么多分钟的视频（找短视频参考时用，比如5）；"
+                                               "同时去掉整套课程的合集。时长不详的照常算"},
+            },
+            "required": ["query"],
+            "additionalProperties": False,
+        },
+        "annotations": _READ_ONLY,
     },
     {
         "name": "library_overview",
@@ -443,18 +476,38 @@ def tool_get_video(conn: sqlite3.Connection, args: dict) -> dict:
     return out
 
 
-def _occurrences(text: str, query: str, context: int, limit: int) -> tuple[int, list[dict]]:
-    """数出所有命中；已经完整落在上一段摘录里的命中不再单独摘一段。"""
+def _occurrences(raw: str, query: str, context: int, limit: int) -> tuple[int, list[dict]]:
+    """在统一写法后的文字里数出所有命中；摘录取回原文（保留大小写、全半角），方便原样引用。
+
+    已经完整落在上一段摘录里的命中不再单独摘一段。
+    """
+    text = normalize_text(raw)
+    mapping: list = []  # 第一次真要摘录时才算原文位置：大多数评论根本没命中
+
+    def excerpt(start: int, end: int) -> tuple[str, bool]:
+        if not mapping:
+            mapping.append(normalize_with_offsets(raw))
+        mapped = mapping[0]
+        if mapped is None:  # 极少数映射不上的文字：退回统一写法后的摘录，标成不是原文
+            piece, verbatim = text[start:end], False
+        else:
+            _, starts, ends = mapped
+            piece, verbatim = tidy_whitespace(raw[starts[start]:ends[end - 1]]), True
+        return ("…" if start else "") + piece + ("…" if end < len(text) else ""), verbatim
+
     total, hits, pos, shown_until = 0, [], text.find(query), -1
     while pos != -1:
         total += 1
         if len(hits) < limit and pos + len(query) > shown_until:
             shown_until = pos + len(query) + context
-            start, end = max(0, pos - context), pos + len(query) + context
+            start, end = max(0, pos - context), min(len(text), pos + len(query) + context)
+            piece, verbatim = excerpt(start, end)
             hits.append({
                 "position": pos,
                 "percent": round(pos * 100 / max(1, len(text))),
-                "excerpt": ("…" if start else "") + text[start:end] + ("…" if end < len(text) else ""),
+                "excerpt": piece,
+                # False：这段是统一了大小写、全半角和标点之后的文字，不能当原话引用
+                "verbatim": verbatim,
             })
         pos = text.find(query, pos + len(query))
     return total, hits
@@ -475,12 +528,12 @@ def tool_find_in_video(conn: sqlite3.Connection, args: dict) -> dict:
     def scan(field: str, text: str, extra: dict | None = None) -> None:
         nonlocal budget
         # 摘录名额用完后仍然计数，counts给的是全部命中数
-        total, hits = _occurrences(normalize_text(text), query, context, max(budget, 0))
+        total, hits = _occurrences(text, query, context, max(budget, 0))
         if not total:
             return
         totals[FIELD_NAMES[field]] = totals.get(FIELD_NAMES[field], 0) + total
         for h in hits:
-            item = {"source": FIELD_NAMES[field], "excerpt": h["excerpt"]}
+            item = {"source": FIELD_NAMES[field], "excerpt": h["excerpt"], "verbatim": h["verbatim"]}
             if field == "transcript":
                 item["at_percent"] = h["percent"]
             item.update(extra or {})
@@ -511,7 +564,8 @@ def tool_find_in_video(conn: sqlite3.Connection, args: dict) -> dict:
         "has_transcript": t is not None,
         "counts": totals,
         "hits": found,
-        "note": ("摘录是统一了全半角、大小写和空白后的文字；at_percent是在逐字稿里大约百分之几的位置。"
+        "note": ("verbatim为true的摘录是原文（只把换行和多余空白排成一行），可以原样引用；"
+                 "为false的统一过大小写、全半角和标点，引用前用get_video读原文。at_percent是在逐字稿里大约百分之几的位置。"
                  + ("" if t is not None else "这条视频没有逐字稿，只查了标题、文案和评论。")),
     }
 
@@ -610,22 +664,247 @@ def tool_library_overview(conn: sqlite3.Connection, args: dict, library: str = "
     }
 
 
+# 评论里像在提问的：问号，或者常见的提问说法
+_QUESTION = re.compile(
+    r"[?？]|怎么|如何|吗|能不能|可不可以|有没有|求问|请问|哪个|哪些|多少|是不是|要不要|该不该|咋"
+)
+_OPENING_CHARS = 120
+
+# 按关键词把视频和提问归到考试的哪一块。教学类在前，选岗考情放最后
+EXAM_AREAS: list[tuple[str, re.Pattern[str]]] = [(name, re.compile(words)) for name, words in [
+    ("行测·言语理解", r"言语|片段阅读|逻辑填空|选词填空|语句排序|成语|主旨题"),
+    ("行测·数量关系", r"数量关系|数学运算|工程问题|行程问题|排列组合|概率题|概率问题|数字推理|数资"),
+    ("行测·判断推理", r"判断推理|图形推理|图推|定义判断|类比推理|逻辑判断|逻辑题|翻译推理"),
+    ("行测·资料分析", r"资料分析|资料题|增长率|增长量|比重|速算|数资"),
+    ("行测·常识和政治理论", r"常识|政治理论|时政"),
+    ("行测（总体）", r"行测"),
+    ("申论·归纳概括", r"归纳概括|概括题|总括词|要点概括"),
+    ("申论·综合分析", r"综合分析"),
+    ("申论·提出对策", r"提出对策|对策题|写对策"),
+    ("申论·公文写作", r"贯彻执行|公文|应用文|情况汇报|倡议书|讲话稿"),
+    ("申论·大作文", r"大作文|文章写作|议论文"),
+    ("申论（总体）", r"申论"),
+    ("面试", r"面试|结构化|无领导|半结构"),
+    ("备考规划", r"备考|规划|零基础|小白|刷题|题量|备考计划|学习计划|复习|提速|正确率"),
+    ("选岗和考情", r"选岗|岗位|进面|分数线|报名人数|招录|竞争比|多少分|几分(?!钟)|报班|课程"),
+]]
+# 整套课程的合集：B站多P视频只给第一集的时长，按时长筛不掉，看标题认
+# 只认明确是整套课程的说法；「易错成语合集」「3分钟一口气讲完」这类短视频照常算
+_COMPILATION = re.compile(r"全\s*\d+\s*[集节讲期]|\d+\s*集全|全集|系统课|课程合集|全套课")
+_AREA_OPENING_CHARS = 300  # 长逐字稿什么都会提到：只看标题和开头一段来归类
+
+
+def exam_areas(text: str) -> list[str]:
+    """一段文字涉及考试的哪几块。具体模块命中了，就不再标同一科的「总体」。"""
+    hits = [name for name, pattern in EXAM_AREAS if pattern.search(text)]
+    for subject in ("行测", "申论"):
+        if any(h.startswith(subject + "·") for h in hits):
+            hits = [h for h in hits if h != f"{subject}（总体）"]
+    return hits
+
+
+def _opening(text: str | None) -> str | None:
+    """逐字稿开头一段（口播的前十几秒），空白压成一个空格。"""
+    if not text:
+        return None
+    line = " ".join(text.split())
+    return line[:_OPENING_CHARS] + ("…" if len(line) > _OPENING_CHARS else "")
+
+
+_BATCH = 500  # 一次IN查询带多少个视频编号（SQLite变量数上限以内）
+_UNKNOWN_CREATOR = "（未知博主）"
+
+
+def _batched(conn: sqlite3.Connection, sql: str, keys: list[tuple[str, str]]):
+    """按平台分批跑「... WHERE platform=? AND video_id IN (...)」，避免一条视频一次查询。"""
+    by_platform: dict[str, list[str]] = {}
+    for plat, vid in keys:
+        by_platform.setdefault(plat, []).append(vid)
+    for plat, ids in by_platform.items():
+        for i in range(0, len(ids), _BATCH):
+            chunk = ids[i:i + _BATCH]
+            marks = ",".join("?" * len(chunk))
+            yield from conn.execute(sql.format(ids=marks), [plat, *chunk])
+
+
+def _question_key(text: str) -> str:
+    """去重用：统一写法，去掉句末标点（「能进面吗？」和「能进面吗」算同一条）。"""
+    return normalize_text(text).rstrip("?？!！。，,.~～ ")
+
+
+def tool_topic_brief(conn: sqlite3.Connection, args: dict) -> dict:
+    query = _str_arg(args, "query", required=True)
+    platform = _platform_arg(args)
+    top_n = _int_arg(args, "top_videos", 10, 1, 30)
+    question_n = _int_arg(args, "questions", 15, 0, 50)
+    max_minutes = args.get("max_minutes")
+    if max_minutes is not None:
+        max_minutes = _int_arg(args, "max_minutes", 0, 1, 600)
+    if not normalize_text(query).strip():
+        raise ToolError("话题词不能为空")
+    matched = search.search(conn, query, platform=platform, limit=1_000_000)
+    evidence = [r for r in matched if _is_evidence(r)]
+    sources = {(r.platform, r.video_id): [FIELD_NAMES.get(h.field, h.field) for h in r.hits
+                                          if not h.tag_only] for r in evidence}
+
+    # 先只取排序和聚合要用的列；逐字稿只给排在前面的几条取开头
+    rows: dict[tuple[str, str], sqlite3.Row] = {}
+    for row in _batched(conn, """
+            SELECT v.platform, v.video_id, v.title, v.url, v.published_at, v.duration_seconds,
+                   v.likes, v.comments_count, v.favorites, v.shares,
+                   COALESCE(c.name, '') AS creator, COALESCE(v.creator_id, '') AS creator_id
+            FROM videos v
+            LEFT JOIN creators c ON c.platform=v.platform AND c.creator_id=v.creator_id
+            WHERE v.platform=? AND v.video_id IN ({ids})""", list(sources)):
+        if max_minutes is not None and (
+            _COMPILATION.search(row["title"])
+            or (row["duration_seconds"] is not None and row["duration_seconds"] > max_minutes * 60)
+        ):
+            continue
+        rows[(row["platform"], row["video_id"])] = row
+
+    ranked = sorted(rows.values(), key=lambda v: (v["likes"] is None, -(v["likes"] or 0),
+                                                 v["platform"], v["video_id"]))[:top_n]
+    openings = {
+        (t["platform"], t["video_id"]): t["head"]
+        for t in _batched(conn, f"""
+            SELECT platform, video_id, substr(text, 1, {_AREA_OPENING_CHARS * 2}) AS head
+            FROM transcripts WHERE platform=? AND video_id IN ({{ids}})""",
+            [(v["platform"], v["video_id"]) for v in ranked])
+    }
+    top = []
+    for v in ranked:
+        head = openings.get((v["platform"], v["video_id"]))
+        top.append({
+            "platform_name": PLATFORM_NAMES.get(v["platform"], v["platform"]),
+            "platform": v["platform"],
+            "video_id": v["video_id"],
+            "title": _short(v["title"]),
+            "url": v["url"],
+            "creator": v["creator"],
+            "published": _date(v["published_at"]),
+            "duration_seconds": v["duration_seconds"],
+            "likes": v["likes"],
+            "comments_count": v["comments_count"],
+            "favorites": v["favorites"],
+            "shares": v["shares"],
+            "matched_in": sources.get((v["platform"], v["video_id"]), []),
+            "areas": exam_areas(v["title"] + " " + (head or "")[:_AREA_OPENING_CHARS]),
+            "compilation": bool(_COMPILATION.search(v["title"])),
+            "opening": _opening(head),
+        })
+
+    creators: dict[tuple[str, str], dict] = {}
+    unknown_creator_videos = 0
+    for v in rows.values():
+        if not v["creator"]:
+            unknown_creator_videos += 1  # 不知道是谁发的：不进博主排行，单独计数
+            continue
+        # 按账号算，不按昵称：不同账号可能同名
+        key = (v["platform"], v["creator_id"] or v["creator"])
+        c = creators.get(key)
+        if c is None:
+            c = creators[key] = {
+                "platform_name": PLATFORM_NAMES.get(v["platform"], v["platform"]),
+                "creator": v["creator"], "videos": 0, "best_likes": v["likes"],
+                "best_title": _short(v["title"]), "best_url": v["url"],
+            }
+        elif v["likes"] is not None and (c["best_likes"] is None or v["likes"] > c["best_likes"]):
+            c["best_likes"], c["best_title"], c["best_url"] = v["likes"], _short(v["title"]), v["url"]
+        c["videos"] += 1
+    creator_list = sorted(creators.values(), key=lambda c: (
+        -c["videos"], c["best_likes"] is None, -(c["best_likes"] or 0), c["creator"]))[:15]
+
+    timeline: dict[str, int] = {}
+    for v in rows.values():
+        month = (_date(v["published_at"]) or "")[:7] or "日期不详"
+        timeline[month] = timeline.get(month, 0) + 1
+
+    # 观众提问：同一平台里同一个问题出现多次时留点赞最高的那条，全部扫完再排序。
+    # 不跨平台合并：各平台的点赞不能比，合并会把另一个平台的出处丢掉
+    best: dict[str, tuple] = {}
+    if rows:
+        for c in _batched(conn, """
+                SELECT platform, video_id, text, likes FROM comments
+                WHERE platform=? AND video_id IN ({ids}) AND length(text) >= 6""", list(rows)):
+            text = " ".join(c["text"].split())
+            if not 6 <= len(text) <= 200 or not _QUESTION.search(text):
+                continue
+            key = (c["platform"], _question_key(text))
+            rank = (c["likes"] is None, -(c["likes"] or 0))
+            if key not in best or rank < best[key][0]:
+                best[key] = (rank, c["likes"], text, rows[(c["platform"], c["video_id"])])
+    candidates = sorted(best.values(), key=lambda b: (b[0], b[2]))
+    questions = [{
+        "question": text, "likes": likes, "areas": exam_areas(text),
+        "under_video": _short(v["title"], 40), "url": v["url"],
+        "platform_name": PLATFORM_NAMES.get(v["platform"], v["platform"]),
+        "platform": v["platform"], "video_id": v["video_id"],
+        "creator": v["creator"], "published": _date(v["published_at"]),
+    } for _rank, likes, text, v in candidates[:question_n]]
+    # 所有提问（不止列出来的这几条）按考试的哪一块计数，教学类在前
+    area_counts: dict[str, int] = {}
+    for _rank, _likes, text, _v in candidates:
+        for area in exam_areas(text) or ["其他"]:
+            area_counts[area] = area_counts.get(area, 0) + 1
+    order = [name for name, _ in EXAM_AREAS] + ["其他"]
+
+    by_platform: dict[str, int] = {}
+    for v in rows.values():
+        name = PLATFORM_NAMES.get(v["platform"], v["platform"])
+        by_platform[name] = by_platform.get(name, 0) + 1
+    note = ("视频只算标题、文案或逐字稿里讲到这个词的；只在话题标签或评论里出现的不算。"
+            "点赞数只在同一平台内可比，平台没给的留空；跨平台时按平台分开看，或者传platform。"
+            "观众提问是按问号和「怎么」「有没有」等说法挑出来的，不是全部评论。"
+            "areas是按关键词归的类，可能有漏有错。opening为空表示这条没有逐字稿。" + UNVERIFIED)
+    if not rows and evidence:
+        note = (f"有{len(evidence)}条视频在正文里讲到这个词，但都超过{max_minutes}分钟或是整套课程合集，"
+                "被max_minutes筛掉了：去掉max_minutes再看。" + note)
+    elif not rows:
+        note = "没有视频在正文里讲到这个词：换更短、更具体的说法再试。" + note
+    return {
+        "query": query,
+        "evidence_videos": len(rows),
+        "filtered_out_videos": len(evidence) - len(rows),
+        "lead_only_videos": len(matched) - len(evidence),
+        "by_platform": by_platform,
+        "top_videos": top,
+        "creators": creator_list,
+        "unknown_creator_videos": unknown_creator_videos,
+        "by_month": dict(sorted(timeline.items())),
+        "audience_questions": questions,
+        "questions_total": len(candidates),
+        "questions_by_area": {a: area_counts[a] for a in order if a in area_counts},
+        "note": note,
+    }
+
+
 def tool_open_workbench(conn: sqlite3.Connection, args: dict) -> dict:
     query = _str_arg(args, "query") or ""
     platform = _platform_arg(args)
+    video_id = _str_arg(args, "video_id")
+    focus = None
+    if video_id:
+        if not platform:
+            raise ToolError("给了video_id就要同时给platform")
+        row = _get_video_row(conn, {"platform": platform, "video_id": video_id})
+        focus = {"platform": platform, "video_id": video_id, "title": _short(row["title"])}
+        platform = None  # 打开某条视频时，结果列表不限平台
     search_result = None
     if normalize_text(query).strip():
         search_args = {"query": query, "limit": WORKBENCH_FIRST_PAGE}
         if platform:
             search_args["platform"] = platform
         search_result = tool_search_videos(conn, search_args)
-    return {"query": query, "platform": platform, "search": search_result}
+    return {"query": query, "platform": platform, "search": search_result, "focus": focus}
 
 
 def _workbench_summary(value: dict) -> str:
     """给助手看的简短文字：首屏结果已经在面板里，不必把整份结果塞进对话。"""
     found = value.get("search")
     head = "已打开检索面板。"
+    if value.get("focus"):
+        head += f"打开的是《{value['focus']['title']}》的详情。"
     if found:
         head += (f"「{found['query']}」命中{found['matched_videos']}条视频，"
                  f"其中{found['evidence_videos']}条是正文证据。")
@@ -635,6 +914,7 @@ def _workbench_summary(value: dict) -> str:
 _ALLOWED_ARGS = {t["name"]: set(t["inputSchema"]["properties"]) for t in TOOLS}
 
 HANDLERS = {
+    "topic_brief": tool_topic_brief,
     "search_videos": tool_search_videos,
     "get_video": tool_get_video,
     "find_in_video": tool_find_in_video,

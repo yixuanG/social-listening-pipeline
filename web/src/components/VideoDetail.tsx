@@ -8,6 +8,7 @@ import { Button, SourceTag } from "./ui";
 interface FoundHit {
   source: string;
   excerpt: string;
+  verbatim?: boolean; // false：统一过大小写、全半角和标点，不是一字不差的原话
   at_percent?: number;
   author?: string;
   likes?: number | null;
@@ -302,6 +303,11 @@ function QuoteList({
                 {h.author && <span>{h.author} · 赞 {formatCount(h.likes)}</span>}
               </div>
               <p className="text-[15px] leading-7">{highlight(h.excerpt, query)}</p>
+              {h.verbatim === false ? (
+                <p className="mt-2 text-[12px] text-muted">
+                  这段摘录统一过写法（大小写、全半角、标点），不是一字不差的原话，引用前请到{h.source}里核对。
+                </p>
+              ) : (
               <div className="mt-2 flex gap-2">
                 <Button onClick={() => onCopy(h.excerpt, where)}>
                   <Copy size={14} /> 复制这段和出处
@@ -312,6 +318,7 @@ function QuoteList({
                   </Button>
                 )}
               </div>
+              )}
             </li>
           );
         })}
