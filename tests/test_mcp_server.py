@@ -45,6 +45,21 @@ def test_search_counts_everything_but_returns_limit(library):
     assert out["by_platform"] == {"B站": 1, "小红书": 1}
 
 
+def test_search_pages_past_the_limit(library):
+    first = call(library, "search_videos", {"query": "贵州省考", "limit": 1})
+    assert first["matched_videos"] > 1 and first["offset"] == 0 and first["next_offset"] == 1
+    seen = [(r["platform"], r["video_id"]) for r in first["results"]]
+    offset = first["next_offset"]
+    while offset is not None:
+        page = call(library, "search_videos", {"query": "贵州省考", "limit": 1, "offset": offset})
+        assert page["offset"] == offset and page["matched_videos"] == first["matched_videos"]
+        seen += [(r["platform"], r["video_id"]) for r in page["results"]]
+        offset = page["next_offset"]
+    assert len(seen) == len(set(seen)) == first["matched_videos"]
+    past = call(library, "search_videos", {"query": "贵州省考", "offset": 999})
+    assert past["results"] == [] and past["next_offset"] is None
+
+
 def test_search_hints_when_nothing_or_only_leads(library):
     assert "换更短" in call(library, "search_videos", {"query": "不存在的词"})["note"]
     lead = call(library, "search_videos", {"query": "贵州省考", "platform": "xiaohongshu"})

@@ -83,6 +83,8 @@ TOOLS: list[dict[str, Any]] = [
                 "platform": _PLATFORM_PROP,
                 "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 10,
                           "description": "最多返回多少条视频"},
+                "offset": {"type": "integer", "minimum": 0, "default": 0,
+                           "description": "从第几条开始返回（0起），用上一次返回的next_offset接着取"},
             },
             "required": ["query"],
             "additionalProperties": False,
@@ -301,11 +303,12 @@ def tool_search_videos(conn: sqlite3.Connection, args: dict) -> dict:
     query = _str_arg(args, "query", required=True)
     platform = _platform_arg(args)
     limit = _int_arg(args, "limit", 10, 1, 50)
+    offset = _int_arg(args, "offset", 0, 0)
     if not normalize_text(query).strip():
         raise ToolError("搜索词不能为空")
     # 先取全部命中再截断，好告诉调用方一共有多少条、各占多少
     everything = search.search(conn, query, platform=platform, limit=1_000_000)
-    shown = everything[:limit]
+    shown = everything[offset:offset + limit]
     basics = _video_basics(conn, [(r.platform, r.video_id) for r in shown])
     results = []
     for r in shown:
@@ -345,6 +348,8 @@ def tool_search_videos(conn: sqlite3.Connection, args: dict) -> dict:
         "lead_only_videos": len(everything) - evidence,
         "by_platform": by_platform,
         "returned": len(results),
+        "offset": offset,
+        "next_offset": offset + len(results) if offset + len(results) < len(everything) else None,
         "note": note,
         "results": results,
     }

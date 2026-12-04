@@ -73,6 +73,30 @@ export function AppShell() {
     }
   }, []);
 
+  const [loadingMore, setLoadingMore] = useState(false);
+
+  const loadMore = useCallback(async () => {
+    if (!data || data.next_offset == null || loadingMore) return;
+    // 换了搜索就丢掉这一页，免得把旧词的结果接到新列表后面
+    const id = searchId.current;
+    setLoadingMore(true);
+    try {
+      const args: Record<string, unknown> = { query: data.query, limit: 50, offset: data.next_offset };
+      if (platform) args.platform = platform;
+      const page = await callTool<SearchResponse>("search_videos", args);
+      if (id !== searchId.current) return;
+      setData((prev) =>
+        prev && prev.query === page.query
+          ? { ...page, offset: 0, returned: prev.results.length + page.results.length, results: [...prev.results, ...page.results] }
+          : prev,
+      );
+    } catch (e) {
+      if (id === searchId.current) notify(`加载更多失败：${(e as Error).message}`, "error");
+    } finally {
+      setLoadingMore(false);
+    }
+  }, [data, loadingMore, platform, notify]);
+
   const applyWorkbench = useCallback(
     (init: WorkbenchStart) => {
       setInput(init.query);
@@ -209,6 +233,18 @@ export function AppShell() {
                   <ResultList results={shown} query={data.query} selectedKey={selectedKey} onSelect={setSelected} />
                 ) : (
                   <p className="p-6 text-muted">没有符合筛选的结果。</p>
+                )}
+                {data.next_offset != null && (
+                  <div className="p-4 text-center">
+                    <button
+                      type="button"
+                      onClick={loadMore}
+                      disabled={loadingMore}
+                      className="rounded border border-line px-3 py-1.5 text-[13px] hover:bg-panel disabled:opacity-50"
+                    >
+                      {loadingMore ? "正在加载…" : `再显示${Math.min(50, data.matched_videos - data.results.length)}条（还有${data.matched_videos - data.results.length}条）`}
+                    </button>
+                  </div>
                 )}
               </>
             )}
