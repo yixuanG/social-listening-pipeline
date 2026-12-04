@@ -20,7 +20,7 @@ function ResultCard({
         onClick={onSelect}
         aria-current={selected ? "true" : undefined}
         className={`w-full border-b border-line px-4 py-3 text-left transition ${
-          selected ? "bg-accent-soft" : "hover:bg-panel"
+          selected ? "bg-accent-soft shadow-[inset_2px_0_0_var(--accent)]" : "hover:bg-panel/60"
         }`}
       >
         <span className="flex items-baseline gap-2 text-[12px] text-muted">
@@ -59,7 +59,7 @@ export function ResultList({
   const group = (title: string, hint: string, items: SearchResultItem[]) =>
     items.length > 0 && (
       <section>
-        <h2 className="sticky top-0 z-10 border-b border-line bg-panel px-4 py-1.5 text-[12px] text-muted">
+        <h2 className="sticky top-0 z-10 border-b border-line bg-bg/95 px-4 py-1.5 text-[12px] text-muted backdrop-blur">
           <span className="font-medium text-fg">{title}</span> · {items.length}条
           <span className="ml-1.5">{hint}</span>
         </h2>

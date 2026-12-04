@@ -1,60 +1,71 @@
 @import "tailwindcss";
 
-/* 颜色都走变量：浏览器跟随系统深浅色，面板跟随WorkBuddy的主题（data-theme） */
+/*! 部分样式改写自 shadcn-admin，https://github.com/satnaing/shadcn-admin
+MIT License, Copyright (c) 2024 Sat Naing
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+
+/* 颜色都走变量：浏览器跟随系统深浅色，面板跟随WorkBuddy的主题（data-theme）。
+   配色、圆角和下面组件的样式取自shadcn-admin（MIT，Copyright (c) 2024 Sat Naing）的slate主题 */
 :root {
-  --bg: #ffffff;
-  --panel: #f7f7f8;
-  --fg: #18181b;
-  --muted: #6b6b76;
-  --line: #e4e4e7;
-  --accent: #2b59c3;
-  --accent-soft: #e8eefb;
-  --on-accent: #ffffff;
+  --radius: 0.625rem;
+  --bg: oklch(1 0 0);
+  --panel: oklch(0.968 0.007 247.896);
+  --fg: oklch(0.129 0.042 264.695);
+  --muted: oklch(0.554 0.046 257.417);
+  --line: oklch(0.929 0.013 255.508);
+  --ring: oklch(0.704 0.04 256.788);
+  --accent: oklch(0.208 0.042 265.755);
+  --accent-soft: oklch(0.968 0.007 247.896);
+  --on-accent: oklch(0.984 0.003 247.858);
   --on-ok: #ffffff;
   --mark: #fde68a;
   --mark-active: #f59e0b;
   --lead: #8a6d1d;
   --lead-soft: #fbf3dc;
   --ok: #17803d;
-  --danger: #b42318;
+  --danger: oklch(0.577 0.245 27.325);
   color-scheme: light;
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
-    --bg: #141416;
-    --panel: #1c1c1f;
-    --fg: #ececef;
-    --muted: #9b9ba6;
-    --line: #2e2e33;
-    --accent: #7ea2f0;
-    --accent-soft: #1f2a44;
-  --on-accent: #0f1a33;
-  --on-ok: #0b1f12;
+    --bg: oklch(0.129 0.042 264.695);
+    --panel: oklch(0.208 0.042 265.755);
+    --fg: oklch(0.984 0.003 247.858);
+    --muted: oklch(0.704 0.04 256.788);
+    --line: oklch(1 0 0 / 10%);
+    --ring: oklch(0.551 0.027 264.364);
+    --accent: oklch(0.929 0.013 255.508);
+    --accent-soft: oklch(0.279 0.041 260.031);
+    --on-accent: oklch(0.208 0.042 265.755);
+    --on-ok: #0b1f12;
     --mark: #7a5d0f;
     --mark-active: #c48a12;
     --lead: #e3c26b;
     --lead-soft: #2f2816;
     --ok: #4ccb7a;
-    --danger: #f97066;
+    --danger: oklch(0.704 0.191 22.216);
     color-scheme: dark;
   }
 }
 :root[data-theme="dark"] {
-  --bg: #141416;
-  --panel: #1c1c1f;
-  --fg: #ececef;
-  --muted: #9b9ba6;
-  --line: #2e2e33;
-  --accent: #7ea2f0;
-  --accent-soft: #1f2a44;
-  --on-accent: #0f1a33;
+  --bg: oklch(0.129 0.042 264.695);
+  --panel: oklch(0.208 0.042 265.755);
+  --fg: oklch(0.984 0.003 247.858);
+  --muted: oklch(0.704 0.04 256.788);
+  --line: oklch(1 0 0 / 10%);
+  --ring: oklch(0.551 0.027 264.364);
+  --accent: oklch(0.929 0.013 255.508);
+  --accent-soft: oklch(0.279 0.041 260.031);
+  --on-accent: oklch(0.208 0.042 265.755);
   --on-ok: #0b1f12;
   --mark: #7a5d0f;
   --mark-active: #c48a12;
   --lead: #e3c26b;
   --lead-soft: #2f2816;
   --ok: #4ccb7a;
-  --danger: #f97066;
+  --danger: oklch(0.704 0.191 22.216);
   color-scheme: dark;
 }
 
@@ -72,6 +83,11 @@
   --color-lead-soft: var(--lead-soft);
   --color-ok: var(--ok);
   --color-danger: var(--danger);
+  --color-ring: var(--ring);
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
   --font-sans: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB",
     "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
 }
@@ -101,6 +117,14 @@ mark[data-active="true"] {
   color: #111;
 }
 :focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--ring);
   outline-offset: 2px;
+}
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--line) transparent;
+}
+button:not(:disabled),
+[role="button"]:not(:disabled) {
+  cursor: pointer;
 }

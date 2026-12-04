@@ -2,7 +2,7 @@ import { Search } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { callTool, onLaterWorkbench, start, type Mode, type WorkbenchStart } from "./api";
 import { ResultList } from "./components/ResultList";
-import { Chip } from "./components/ui";
+import { Button, Chip } from "./components/ui";
 import { VideoDetail } from "./components/VideoDetail";
 import { PLATFORM_NAMES, type Overview, type Platform, type SearchResponse, type SearchResultItem } from "./types";
 
@@ -180,7 +180,7 @@ export function AppShell() {
 
   return (
     <div className="flex h-full flex-col">
-      <header className="border-b border-line px-4 pt-3 pb-2.5">
+      <header className="border-b border-line px-4 pt-3 pb-3">
         <form
           className="flex items-center gap-2"
           onSubmit={(e) => {
@@ -188,8 +188,8 @@ export function AppShell() {
             if (!composing.current) runSearch(input, platform);
           }}
         >
-          <label className="flex flex-1 items-center gap-2 rounded-lg border border-line bg-bg px-3 focus-within:border-accent">
-            <Search size={16} className="text-muted" />
+          <label className="flex h-9 flex-1 items-center gap-2 rounded-md border border-line bg-bg px-3 shadow-xs transition-[color,box-shadow] focus-within:border-ring focus-within:ring-[3px] focus-within:ring-ring/50">
+            <Search size={16} className="shrink-0 text-muted" />
             <input
               ref={inputRef}
               value={input}
@@ -204,14 +204,14 @@ export function AppShell() {
               }}
               placeholder="搜一个具体的词，比如「进面」「申论」"
               aria-label="搜索词"
-              className="h-10 min-w-0 flex-1 bg-transparent text-[15px] outline-none"
+              className="h-full min-w-0 flex-1 bg-transparent text-[14px] outline-none placeholder:text-muted"
             />
           </label>
-          <button type="submit" className="h-10 rounded-lg bg-accent px-4 text-on-accent hover:opacity-90">
+          <Button type="submit" variant="primary" size="md">
             搜索
-          </button>
+          </Button>
         </form>
-        <div className="mt-2 flex flex-wrap items-center gap-1.5">
+        <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
           <Chip active={platform === null} onClick={() => choosePlatform(null)}>
             全部平台
           </Chip>
@@ -247,7 +247,7 @@ export function AppShell() {
             {!loading && !error && !data && <Welcome overview={overview} onPick={(q) => { setInput(q); runSearch(q, platform); }} />}
             {!loading && data && (
               <>
-                <p className="border-b border-line px-4 py-2 text-[12px] text-muted">
+                <p className="border-b border-line px-4 py-2 text-[12px] leading-5 text-muted">
                   「{data.query}」命中{data.matched_videos}条视频：{data.evidence_videos}条讲到了这个词，
                   {data.lead_only_videos}条只在标签或评论里
                   {data.returned < data.matched_videos && `（显示前${data.returned}条）`}。{data.note}
@@ -259,14 +259,9 @@ export function AppShell() {
                 )}
                 {data.next_offset != null && (
                   <div className="p-4 text-center">
-                    <button
-                      type="button"
-                      onClick={loadMore}
-                      disabled={loadingMore}
-                      className="rounded border border-line px-3 py-1.5 text-[13px] hover:bg-panel disabled:opacity-50"
-                    >
+                    <Button onClick={loadMore} disabled={loadingMore}>
                       {loadingMore ? "正在加载…" : `再显示${Math.min(50, data.matched_videos - data.results.length)}条（还有${data.matched_videos - data.results.length}条）`}
-                    </button>
+                    </Button>
                   </div>
                 )}
               </>
@@ -295,19 +290,17 @@ export function AppShell() {
 
       {manualCopy !== null && (
         <div className="fixed inset-0 z-20 flex items-center justify-center bg-black/40 p-4" role="dialog" aria-modal="true" aria-label="手动复制">
-          <div className="w-full max-w-lg rounded-xl bg-bg p-4 shadow-xl">
+          <div className="w-full max-w-lg rounded-xl border border-line bg-bg p-5 shadow-lg">
             <p className="mb-2 text-[13px] text-muted">这里不允许直接写剪贴板。文字已经选中，按 ⌘C 复制：</p>
             <textarea
               readOnly
               autoFocus
               value={manualCopy}
               onFocus={(e) => e.currentTarget.select()}
-              className="h-36 w-full resize-none rounded-md border border-line bg-panel p-2 text-[13px]"
+              className="h-36 w-full resize-none rounded-md border border-line bg-transparent p-2 text-[13px] shadow-xs outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50"
             />
             <div className="mt-2 text-right">
-              <button type="button" onClick={() => setManualCopy(null)} className="rounded-md border border-line px-3 py-1 text-[13px]">
-                关闭
-              </button>
+              <Button onClick={() => setManualCopy(null)}>关闭</Button>
             </div>
           </div>
         </div>
@@ -315,8 +308,8 @@ export function AppShell() {
       {toast && (
         <div
           role="status"
-          className={`fixed bottom-10 left-1/2 -translate-x-1/2 rounded-lg px-4 py-2 text-[13px] shadow-lg ${
-            toast.tone === "ok" ? "bg-ok text-on-ok" : "bg-danger text-on-ok"
+          className={`fixed bottom-10 left-1/2 -translate-x-1/2 rounded-md border px-4 py-2 text-[13px] font-medium shadow-lg ${
+            toast.tone === "ok" ? "border-line bg-bg text-fg" : "border-danger bg-bg text-danger"
           }`}
         >
           {toast.text}
@@ -329,7 +322,7 @@ export function AppShell() {
 function Welcome({ overview, onPick }: { overview: Overview | null; onPick: (q: string) => void }) {
   return (
     <div className="mx-auto max-w-xl px-6 py-10">
-      <h1 className="text-[18px] font-semibold">在本地视频资料库里找原话</h1>
+      <h1 className="text-[20px] font-semibold tracking-tight">在本地视频资料库里找原话</h1>
       {overview && (
         <ul className="mt-3 flex flex-wrap gap-x-4 gap-y-1 text-[13px] text-muted">
           {overview.platforms.map((p) => (
