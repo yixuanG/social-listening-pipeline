@@ -8,7 +8,7 @@ import pytest
 
 from social_listening_pipeline import db
 from social_listening_pipeline.mcp_server import TOOLS, Server, serve
-from social_listening_pipeline.models import Comment, Transcript, Video
+from social_listening_pipeline.models import Comment, Creator, Transcript, Video
 
 # 2026-01-13 12:00 北京时间
 PUBLISHED = 1768276800
@@ -487,16 +487,23 @@ def test_topic_brief_limits_and_empty(library):
     assert "不能为空" in error_text(library, "topic_brief", {"query": "  "})
 
 
-def test_skill_only_mentions_tools_and_fields_that_exist(library):
+def test_skill_only_mentions_tools_and_fields_that_exist(library, conn):
     import re
     from pathlib import Path
+
+    # 放一条观众提问，好让提问的字段也算进「存在的字段」
+    db.replace_comments(conn, "bilibili", "BV1", [
+        Comment("bilibili", "BV1", "q", "资料分析怎么提速啊", likes=3)])
+    conn.commit()
 
     skill = (Path(__file__).parent.parent / "integrations" / "workbuddy"
              / "social-topic-assistant" / "SKILL.md").read_text(encoding="utf-8")
     brief = call(library, "topic_brief", {"query": "贵州省考"})
     known = {t["name"] for t in TOOLS} | set(brief) | set(brief["top_videos"][0])
     known |= {p for t in TOOLS for p in t["inputSchema"]["properties"]}
-    known |= set(brief["audience_questions"][0]) if brief["audience_questions"] else set()
+    known |= set(brief["audience_questions"][0])
+    found = call(library, "find_in_video", {"platform": "bilibili", "video_id": "BV1", "query": "贵州省考"})
+    known |= set(found) | set(found["hits"][0])
     mentioned = set(re.findall(r"`([a-z][a-z_]+)`", skill))
     assert mentioned - known == set()
 
@@ -553,9 +560,34 @@ def test_topic_brief_question_dedupe_keeps_most_liked(library, conn):
     assert out["questions_by_area"] == {
         "行测·资料分析": 1, "申论·大作文": 1, "申论（总体）": 1, "备考规划": 1,
     }
-    # 不带评论者昵称
-    assert all(set(q) == {"question", "likes", "areas", "under_video", "url", "platform_name"}
+    # 不带评论者昵称；出处字段够写引用、够打开面板
+    assert all(set(q) == {"question", "likes", "areas", "under_video", "url", "platform_name",
+                          "platform", "video_id", "creator", "published"}
                for q in out["audience_questions"])
+    assert out["audience_questions"][0]["video_id"] == "BV1"
+
+
+def test_topic_brief_keeps_same_question_on_each_platform(library, conn):
+    db.upsert_video(conn, Video("douyin", "d9", "https://d/d9", "贵州省考申论讲解"))
+    db.replace_comments(conn, "bilibili", "BV1", [
+        Comment("bilibili", "BV1", "a", "资料分析怎么提速啊", likes=7)])
+    db.replace_comments(conn, "douyin", "d9", [
+        Comment("douyin", "d9", "b", "资料分析怎么提速啊？", likes=900)])
+    conn.commit()
+    out = call(library, "topic_brief", {"query": "贵州省考"})
+    got = {(q["platform"], q["video_id"], q["likes"]) for q in out["audience_questions"]}
+    assert {("bilibili", "BV1", 7), ("douyin", "d9", 900)} <= got
+
+
+def test_topic_brief_counts_creators_by_account_not_name(library, conn):
+    for cid in ("u1", "u2"):
+        db.upsert_creator(conn, Creator("douyin", cid, "同名老师"), commit=False)
+    db.upsert_video(conn, Video("douyin", "n1", "https://d/n1", "贵州省考一", creator_id="u1"))
+    db.upsert_video(conn, Video("douyin", "n2", "https://d/n2", "贵州省考二", creator_id="u2"))
+    conn.commit()
+    out = call(library, "topic_brief", {"query": "贵州省考", "platform": "douyin"})
+    same = [c for c in out["creators"] if c["creator"] == "同名老师"]
+    assert [c["videos"] for c in same] == [1, 1]
 
 
 def test_topic_brief_platform_filter_and_lead_only_comments(library, conn):
@@ -620,6 +652,7 @@ def test_topic_brief_says_when_duration_filter_removed_everything(library, conn)
     conn.commit()
     out = call(library, "topic_brief", {"query": "贵州省考", "max_minutes": 5})
     assert out["evidence_videos"] == 0 and "被max_minutes筛掉" in out["note"]
+    assert out["filtered_out_videos"] > 0
 
 
 def test_find_in_video_falls_back_when_offsets_cannot_map(library, conn):
@@ -628,6 +661,10 @@ def test_find_in_video_falls_back_when_offsets_cannot_map(library, conn):
     out = call(library, "find_in_video", {"platform": "douyin", "video_id": "d7",
                                           "query": "申论"})
     assert out["counts"] == {"标题": 1} and "申论" in out["hits"][0]["excerpt"]
+    # 映射不上时摘录被统一过写法，不能当原话
+    assert out["hits"][0]["verbatim"] is False
+    ok = call(library, "find_in_video", {"platform": "bilibili", "video_id": "BV1", "query": "贵州省考"})
+    assert ok["hits"] and all(h["verbatim"] for h in ok["hits"])
 
 
 def test_open_workbench_focus_without_query(library):

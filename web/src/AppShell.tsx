@@ -45,7 +45,7 @@ export function AppShell() {
     toastTimer.current = window.setTimeout(() => setToast(null), 2600);
   }, []);
 
-  const runSearch = useCallback(async (q: string, p: Platform | null) => {
+  const runSearch = useCallback(async (q: string, p: Platform | null): Promise<number> => {
     // 只认最后一次搜索的结果：前一次慢了、后返回，也不会盖掉后一次
     const id = ++searchId.current;
     const trimmed = q.trim();
@@ -55,7 +55,7 @@ export function AppShell() {
     if (!trimmed) {
       setData(null);
       setLoading(false);
-      return;
+      return id;
     }
     setLoading(true);
     try {
@@ -71,6 +71,7 @@ export function AppShell() {
     } finally {
       if (id === searchId.current) setLoading(false);
     }
+    return id;
   }, []);
 
   const [loadingMore, setLoadingMore] = useState(false);
@@ -112,8 +113,8 @@ export function AppShell() {
         setLoading(false);
         setData(init.search);
       } else if (init.query.trim()) {
-        await runSearch(init.query, p);
-        id = searchId.current;
+        // 用这次搜索自己的编号：等待期间来了新的请求，编号对不上就不再改视图
+        id = await runSearch(init.query, p);
       } else {
         // 只让打开某条视频、没给搜索词：清掉上一次的结果，免得左边还是旧列表
         id = ++searchId.current;

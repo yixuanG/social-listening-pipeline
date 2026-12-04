@@ -484,16 +484,16 @@ def _occurrences(raw: str, query: str, context: int, limit: int) -> tuple[int, l
     text = normalize_text(raw)
     mapping: list = []  # 第一次真要摘录时才算原文位置：大多数评论根本没命中
 
-    def excerpt(start: int, end: int) -> str:
+    def excerpt(start: int, end: int) -> tuple[str, bool]:
         if not mapping:
             mapping.append(normalize_with_offsets(raw))
         mapped = mapping[0]
-        if mapped is None:  # 极少数映射不上的文字：退回统一写法后的摘录
-            piece = text[start:end]
+        if mapped is None:  # 极少数映射不上的文字：退回统一写法后的摘录，标成不是原文
+            piece, verbatim = text[start:end], False
         else:
             _, starts, ends = mapped
-            piece = tidy_whitespace(raw[starts[start]:ends[end - 1]])
-        return ("…" if start else "") + piece + ("…" if end < len(text) else "")
+            piece, verbatim = tidy_whitespace(raw[starts[start]:ends[end - 1]]), True
+        return ("…" if start else "") + piece + ("…" if end < len(text) else ""), verbatim
 
     total, hits, pos, shown_until = 0, [], text.find(query), -1
     while pos != -1:
@@ -501,10 +501,13 @@ def _occurrences(raw: str, query: str, context: int, limit: int) -> tuple[int, l
         if len(hits) < limit and pos + len(query) > shown_until:
             shown_until = pos + len(query) + context
             start, end = max(0, pos - context), min(len(text), pos + len(query) + context)
+            piece, verbatim = excerpt(start, end)
             hits.append({
                 "position": pos,
                 "percent": round(pos * 100 / max(1, len(text))),
-                "excerpt": excerpt(start, end),
+                "excerpt": piece,
+                # False：这段是统一了大小写、全半角和标点之后的文字，不能当原话引用
+                "verbatim": verbatim,
             })
         pos = text.find(query, pos + len(query))
     return total, hits
@@ -530,7 +533,7 @@ def tool_find_in_video(conn: sqlite3.Connection, args: dict) -> dict:
             return
         totals[FIELD_NAMES[field]] = totals.get(FIELD_NAMES[field], 0) + total
         for h in hits:
-            item = {"source": FIELD_NAMES[field], "excerpt": h["excerpt"]}
+            item = {"source": FIELD_NAMES[field], "excerpt": h["excerpt"], "verbatim": h["verbatim"]}
             if field == "transcript":
                 item["at_percent"] = h["percent"]
             item.update(extra or {})
@@ -561,7 +564,8 @@ def tool_find_in_video(conn: sqlite3.Connection, args: dict) -> dict:
         "has_transcript": t is not None,
         "counts": totals,
         "hits": found,
-        "note": ("摘录是原文（只把换行和多余空白排成一行），可以原样引用；at_percent是在逐字稿里大约百分之几的位置。"
+        "note": ("verbatim为true的摘录是原文（只把换行和多余空白排成一行），可以原样引用；"
+                 "为false的统一过大小写、全半角和标点，引用前用get_video读原文。at_percent是在逐字稿里大约百分之几的位置。"
                  + ("" if t is not None else "这条视频没有逐字稿，只查了标题、文案和评论。")),
     }
 
@@ -748,7 +752,7 @@ def tool_topic_brief(conn: sqlite3.Connection, args: dict) -> dict:
     for row in _batched(conn, """
             SELECT v.platform, v.video_id, v.title, v.url, v.published_at, v.duration_seconds,
                    v.likes, v.comments_count, v.favorites, v.shares,
-                   COALESCE(c.name, '') AS creator
+                   COALESCE(c.name, '') AS creator, COALESCE(v.creator_id, '') AS creator_id
             FROM videos v
             LEFT JOIN creators c ON c.platform=v.platform AND c.creator_id=v.creator_id
             WHERE v.platform=? AND v.video_id IN ({ids})""", list(sources)):
@@ -796,7 +800,8 @@ def tool_topic_brief(conn: sqlite3.Connection, args: dict) -> dict:
         if not v["creator"]:
             unknown_creator_videos += 1  # 不知道是谁发的：不进博主排行，单独计数
             continue
-        key = (v["platform"], v["creator"])
+        # 按账号算，不按昵称：不同账号可能同名
+        key = (v["platform"], v["creator_id"] or v["creator"])
         c = creators.get(key)
         if c is None:
             c = creators[key] = {
@@ -815,7 +820,8 @@ def tool_topic_brief(conn: sqlite3.Connection, args: dict) -> dict:
         month = (_date(v["published_at"]) or "")[:7] or "日期不详"
         timeline[month] = timeline.get(month, 0) + 1
 
-    # 观众提问：同一个问题出现多次时留点赞最高的那条，全部扫完再排序
+    # 观众提问：同一平台里同一个问题出现多次时留点赞最高的那条，全部扫完再排序。
+    # 不跨平台合并：各平台的点赞不能比，合并会把另一个平台的出处丢掉
     best: dict[str, tuple] = {}
     if rows:
         for c in _batched(conn, """
@@ -824,7 +830,7 @@ def tool_topic_brief(conn: sqlite3.Connection, args: dict) -> dict:
             text = " ".join(c["text"].split())
             if not 6 <= len(text) <= 200 or not _QUESTION.search(text):
                 continue
-            key = _question_key(text)
+            key = (c["platform"], _question_key(text))
             rank = (c["likes"] is None, -(c["likes"] or 0))
             if key not in best or rank < best[key][0]:
                 best[key] = (rank, c["likes"], text, rows[(c["platform"], c["video_id"])])
@@ -833,6 +839,8 @@ def tool_topic_brief(conn: sqlite3.Connection, args: dict) -> dict:
         "question": text, "likes": likes, "areas": exam_areas(text),
         "under_video": _short(v["title"], 40), "url": v["url"],
         "platform_name": PLATFORM_NAMES.get(v["platform"], v["platform"]),
+        "platform": v["platform"], "video_id": v["video_id"],
+        "creator": v["creator"], "published": _date(v["published_at"]),
     } for _rank, likes, text, v in candidates[:question_n]]
     # 所有提问（不止列出来的这几条）按考试的哪一块计数，教学类在前
     area_counts: dict[str, int] = {}
@@ -857,6 +865,7 @@ def tool_topic_brief(conn: sqlite3.Connection, args: dict) -> dict:
     return {
         "query": query,
         "evidence_videos": len(rows),
+        "filtered_out_videos": len(evidence) - len(rows),
         "lead_only_videos": len(matched) - len(evidence),
         "by_platform": by_platform,
         "top_videos": top,
