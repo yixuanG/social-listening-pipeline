@@ -502,7 +502,8 @@ def test_skill_only_mentions_tools_and_fields_that_exist(library, conn):
     known = {t["name"] for t in TOOLS} | set(brief) | set(brief["top_videos"][0])
     known |= {p for t in TOOLS for p in t["inputSchema"]["properties"]}
     known |= set(brief["audience_questions"][0])
-    found = call(library, "find_in_video", {"platform": "bilibili", "video_id": "BV1", "query": "贵州省考"})
+    found = call(library, "find_in_video",
+                 {"platform": "bilibili", "video_id": "BV1", "query": "贵州省考"})
     known |= set(found) | set(found["hits"][0])
     mentioned = set(re.findall(r"`([a-z][a-z_]+)`", skill))
     assert mentioned - known == set()
@@ -663,7 +664,8 @@ def test_find_in_video_falls_back_when_offsets_cannot_map(library, conn):
     assert out["counts"] == {"标题": 1} and "申论" in out["hits"][0]["excerpt"]
     # 映射不上时摘录被统一过写法，不能当原话
     assert out["hits"][0]["verbatim"] is False
-    ok = call(library, "find_in_video", {"platform": "bilibili", "video_id": "BV1", "query": "贵州省考"})
+    ok = call(library, "find_in_video",
+              {"platform": "bilibili", "video_id": "BV1", "query": "贵州省考"})
     assert ok["hits"] and all(h["verbatim"] for h in ok["hits"])
 
 
