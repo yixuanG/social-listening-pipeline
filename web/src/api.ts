@@ -94,6 +94,8 @@ async function doStart(
   // 等不到才用参数自己搜。面板打开以后再来的toolresult交给onLaterWorkbench。
   let fromInput: WorkbenchStart | null = null;
   let settled = false;
+  // 等超时后已经拿参数自己搜了：这次调用的toolresult晚到时丢掉，免得盖掉用户之后的操作
+  let dropLateFirst = false;
   let resolveFirst: (v: WorkbenchStart | null) => void = () => {};
   const first = new Promise<WorkbenchStart | null>((resolve) => (resolveFirst = resolve));
   // 一定要在connect之前挂上：首个通知可能在握手时就到
@@ -111,6 +113,8 @@ async function doStart(
     if (!settled) {
       settled = true;
       resolveFirst(merged);
+    } else if (dropLateFirst) {
+      dropLateFirst = false;
     } else if (merged) {
       laterResult?.(merged);
     }
@@ -141,7 +145,9 @@ async function doStart(
     first,
     new Promise<WorkbenchStart | null>((resolve) =>
       setTimeout(() => {
+        if (settled) return;
         settled = true;
+        dropLateFirst = fromInput !== null;
         resolve(fromInput);
       }, FIRST_RESULT_WAIT_MS),
     ),

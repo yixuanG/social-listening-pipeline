@@ -29,6 +29,7 @@ export function AppShell() {
   const [transcriptOnly, setTranscriptOnly] = useState(false);
   const [data, setData] = useState<SearchResponse | null>(null);
   const [loading, setLoading] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState("");
   const [selected, setSelected] = useState<SearchResultItem | null>(null);
   const [toast, setToast] = useState<{ text: string; tone: "ok" | "error" } | null>(null);
@@ -48,6 +49,7 @@ export function AppShell() {
   const runSearch = useCallback(async (q: string, p: Platform | null) => {
     // 只认最后一次搜索的结果：前一次慢了、后返回，也不会盖掉后一次
     const id = ++searchId.current;
+    setLoadingMore(false); // 上一次搜索还在加载的下一页作废，按钮跟着新结果走
     const trimmed = q.trim();
     setQuery(trimmed);
     setSelected(null);
@@ -73,8 +75,6 @@ export function AppShell() {
     }
   }, []);
 
-  const [loadingMore, setLoadingMore] = useState(false);
-
   const loadMore = useCallback(async () => {
     if (!data || data.next_offset == null || loadingMore) return;
     // 换了搜索就丢掉这一页，免得把旧词的结果接到新列表后面
@@ -93,7 +93,7 @@ export function AppShell() {
     } catch (e) {
       if (id === searchId.current) notify(`加载更多失败：${(e as Error).message}`, "error");
     } finally {
-      setLoadingMore(false);
+      if (id === searchId.current) setLoadingMore(false);
     }
   }, [data, loadingMore, platform, notify]);
 
