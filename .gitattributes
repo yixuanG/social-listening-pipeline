@@ -1,0 +1,2 @@
+# 构建出来的界面文件：PR里默认折叠，不计入语言统计，统一换行符
+src/social_listening_pipeline/ui/index.html linguist-generated=true -diff eol=lf

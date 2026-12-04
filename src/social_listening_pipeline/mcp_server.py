@@ -42,7 +42,8 @@ INSTRUCTIONS = f"""这是一个本地短视频资料库（B站、抖音、小红
 2. 结果里evidence为「{EVIDENCE}」的，说明标题、平台文案或逐字稿里出现了这个词；「{LEAD}」只在话题标签或评论里出现，不能据此说视频在讲这个主题。
 3. 要引用原话时，用find_in_video取这条视频里所有命中处的上下文，或用get_video读整篇逐字稿和评论。
 4. 回答时给出处：视频标题、平台、博主、发布日期和链接。{UNVERIFIED}
-5. 想知道库里有什么，用library_overview；按平台、批次、博主浏览用list_videos。"""
+5. 想知道库里有什么，用library_overview；按平台、批次、博主浏览用list_videos。
+6. 用户想自己翻看结果、看整篇逐字稿时，用open_workbench打开检索面板（可以带上搜索词）。"""
 
 _PLATFORM_PROP = {
     "type": "string",
@@ -54,6 +55,17 @@ _VIDEO_PROPS = {
     "video_id": {"type": "string", "description": "视频编号，取自search_videos或list_videos的结果"},
 }
 _READ_ONLY = {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False}
+
+# 检索面板（MCP Apps）：同一份网页也给浏览器用，见 ui_server.py 和 web/
+UI_URI = "ui://social-listening/workbench"
+UI_MIME = "text/html;profile=mcp-app"
+# 新旧两种写法都给，兼容不同版本的宿主；workbuddy那一项让它开在侧边面板里
+UI_TOOL_META = {
+    "ui": {"resourceUri": UI_URI},
+    "ui/resourceUri": UI_URI,
+    "workbuddy": {"ui": {"launchSurface": "panel"}},
+}
+WORKBENCH_FIRST_PAGE = 20
 
 TOOLS: list[dict[str, Any]] = [
     {
@@ -71,6 +83,8 @@ TOOLS: list[dict[str, Any]] = [
                 "platform": _PLATFORM_PROP,
                 "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 10,
                           "description": "最多返回多少条视频"},
+                "offset": {"type": "integer", "minimum": 0, "default": 0,
+                           "description": "从第几条开始返回（0起），用上一次返回的next_offset接着取"},
             },
             "required": ["query"],
             "additionalProperties": False,
@@ -139,6 +153,25 @@ TOOLS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
         "annotations": _READ_ONLY,
+    },
+    {
+        "name": "open_workbench",
+        "title": "打开检索面板",
+        "description": (
+            "打开可视化检索面板，让用户自己翻结果、看逐字稿、复制原话和出处。"
+            "用户想自己看、想浏览更多结果或要求「打开面板/界面」时用；只需要回答问题时直接用search_videos。"
+            "给了query会预先搜好。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "预先搜的词，可不填"},
+                "platform": _PLATFORM_PROP,
+            },
+            "additionalProperties": False,
+        },
+        "annotations": _READ_ONLY,
+        "_meta": UI_TOOL_META,
     },
     {
         "name": "library_overview",
@@ -270,11 +303,12 @@ def tool_search_videos(conn: sqlite3.Connection, args: dict) -> dict:
     query = _str_arg(args, "query", required=True)
     platform = _platform_arg(args)
     limit = _int_arg(args, "limit", 10, 1, 50)
+    offset = _int_arg(args, "offset", 0, 0)
     if not normalize_text(query).strip():
         raise ToolError("搜索词不能为空")
     # 先取全部命中再截断，好告诉调用方一共有多少条、各占多少
     everything = search.search(conn, query, platform=platform, limit=1_000_000)
-    shown = everything[:limit]
+    shown = everything[offset:offset + limit]
     basics = _video_basics(conn, [(r.platform, r.video_id) for r in shown])
     results = []
     for r in shown:
@@ -314,6 +348,8 @@ def tool_search_videos(conn: sqlite3.Connection, args: dict) -> dict:
         "lead_only_videos": len(everything) - evidence,
         "by_platform": by_platform,
         "returned": len(results),
+        "offset": offset,
+        "next_offset": offset + len(results) if offset + len(results) < len(everything) else None,
         "note": note,
         "results": results,
     }
@@ -574,6 +610,28 @@ def tool_library_overview(conn: sqlite3.Connection, args: dict, library: str = "
     }
 
 
+def tool_open_workbench(conn: sqlite3.Connection, args: dict) -> dict:
+    query = _str_arg(args, "query") or ""
+    platform = _platform_arg(args)
+    search_result = None
+    if normalize_text(query).strip():
+        search_args = {"query": query, "limit": WORKBENCH_FIRST_PAGE}
+        if platform:
+            search_args["platform"] = platform
+        search_result = tool_search_videos(conn, search_args)
+    return {"query": query, "platform": platform, "search": search_result}
+
+
+def _workbench_summary(value: dict) -> str:
+    """给助手看的简短文字：首屏结果已经在面板里，不必把整份结果塞进对话。"""
+    found = value.get("search")
+    head = "已打开检索面板。"
+    if found:
+        head += (f"「{found['query']}」命中{found['matched_videos']}条视频，"
+                 f"其中{found['evidence_videos']}条是正文证据。")
+    return head + "如果看不到面板，可以在命令行运行 cpipe ui，用浏览器打开同一个界面。"
+
+
 _ALLOWED_ARGS = {t["name"]: set(t["inputSchema"]["properties"]) for t in TOOLS}
 
 HANDLERS = {
@@ -581,6 +639,7 @@ HANDLERS = {
     "get_video": tool_get_video,
     "find_in_video": tool_find_in_video,
     "list_videos": tool_list_videos,
+    "open_workbench": tool_open_workbench,
 }
 
 
@@ -618,14 +677,19 @@ class Server:
             return _tool_result(error=str(e))
         except sqlite3.Error as e:
             return _tool_result(error=f"读库出错：{e}")
-        return _tool_result(value)
+        result = _tool_result(value)
+        if name == "open_workbench":
+            result["content"] = [{"type": "text", "text": _workbench_summary(value)}]
+            result["_meta"] = UI_TOOL_META
+        return result
 
     def handle(self, method: str, params: dict) -> dict:
         if method == "initialize":
             asked = params.get("protocolVersion")
             return {
                 "protocolVersion": asked if asked in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[1],
-                "capabilities": {"tools": {"listChanged": False}},
+                "capabilities": {"tools": {"listChanged": False},
+                                 "resources": {"subscribe": False, "listChanged": False}},
                 "serverInfo": {"name": SERVER_NAME, "title": "短视频资料库", "version": _version()},
                 "instructions": INSTRUCTIONS,
             }
@@ -645,9 +709,20 @@ class Server:
             except LookupError:
                 raise _RpcError(-32602, f"没有这个工具：{name}") from None
         # 没声明这些能力，但有的客户端照样会问；回空列表比报错稳妥
-        if method in ("resources/list", "resources/templates/list", "prompts/list"):
-            key = {"resources/list": "resources", "resources/templates/list": "resourceTemplates",
-                   "prompts/list": "prompts"}[method]
+        if method == "resources/list":
+            return {"resources": [{"uri": UI_URI, "name": "检索面板", "mimeType": UI_MIME,
+                                   "description": "短视频资料库的可视化检索界面"}]}
+        if method == "resources/read":
+            if params.get("uri") != UI_URI:
+                raise _RpcError(-32602, f"没有这个资源：{params.get('uri')}")
+            return {"contents": [{
+                "uri": UI_URI,
+                "mimeType": UI_MIME,
+                "text": _workbench_html(),
+                "_meta": {"ui": {"prefersBorder": False, "permissions": {"clipboardWrite": {}}}},
+            }]}
+        if method in ("resources/templates/list", "prompts/list"):
+            key = {"resources/templates/list": "resourceTemplates", "prompts/list": "prompts"}[method]
             return {key: []}
         raise _RpcError(-32601, f"不支持的方法：{method}")
 
@@ -680,6 +755,15 @@ class Server:
             return {"jsonrpc": "2.0", "id": ident,
                     "error": {"code": -32603, "message": f"服务内部出错：{str(e)[:300]}"}}
         return {"jsonrpc": "2.0", "id": ident, "result": result}
+
+
+def _workbench_html() -> str:
+    try:
+        from importlib import resources
+
+        return resources.files(__package__).joinpath("ui/index.html").read_text(encoding="utf-8")
+    except (FileNotFoundError, OSError) as e:
+        raise _RpcError(-32603, "界面文件ui/index.html还没构建，见README") from e
 
 
 class _RpcError(Exception):

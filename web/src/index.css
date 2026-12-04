@@ -1,0 +1,106 @@
+@import "tailwindcss";
+
+/* 颜色都走变量：浏览器跟随系统深浅色，面板跟随WorkBuddy的主题（data-theme） */
+:root {
+  --bg: #ffffff;
+  --panel: #f7f7f8;
+  --fg: #18181b;
+  --muted: #6b6b76;
+  --line: #e4e4e7;
+  --accent: #2b59c3;
+  --accent-soft: #e8eefb;
+  --on-accent: #ffffff;
+  --on-ok: #ffffff;
+  --mark: #fde68a;
+  --mark-active: #f59e0b;
+  --lead: #8a6d1d;
+  --lead-soft: #fbf3dc;
+  --ok: #17803d;
+  --danger: #b42318;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #141416;
+    --panel: #1c1c1f;
+    --fg: #ececef;
+    --muted: #9b9ba6;
+    --line: #2e2e33;
+    --accent: #7ea2f0;
+    --accent-soft: #1f2a44;
+  --on-accent: #0f1a33;
+  --on-ok: #0b1f12;
+    --mark: #7a5d0f;
+    --mark-active: #c48a12;
+    --lead: #e3c26b;
+    --lead-soft: #2f2816;
+    --ok: #4ccb7a;
+    --danger: #f97066;
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #141416;
+  --panel: #1c1c1f;
+  --fg: #ececef;
+  --muted: #9b9ba6;
+  --line: #2e2e33;
+  --accent: #7ea2f0;
+  --accent-soft: #1f2a44;
+  --on-accent: #0f1a33;
+  --on-ok: #0b1f12;
+  --mark: #7a5d0f;
+  --mark-active: #c48a12;
+  --lead: #e3c26b;
+  --lead-soft: #2f2816;
+  --ok: #4ccb7a;
+  --danger: #f97066;
+  color-scheme: dark;
+}
+
+@theme inline {
+  --color-bg: var(--bg);
+  --color-panel: var(--panel);
+  --color-fg: var(--fg);
+  --color-muted: var(--muted);
+  --color-line: var(--line);
+  --color-accent: var(--accent);
+  --color-accent-soft: var(--accent-soft);
+  --color-on-accent: var(--on-accent);
+  --color-on-ok: var(--on-ok);
+  --color-lead: var(--lead);
+  --color-lead-soft: var(--lead-soft);
+  --color-ok: var(--ok);
+  --color-danger: var(--danger);
+  --font-sans: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB",
+    "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.7;
+  -webkit-font-smoothing: antialiased;
+}
+mark {
+  background: var(--mark);
+  color: inherit;
+  border-radius: 2px;
+  padding: 0 1px;
+}
+mark[data-active="true"] {
+  background: var(--mark-active);
+  color: #111;
+}
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}

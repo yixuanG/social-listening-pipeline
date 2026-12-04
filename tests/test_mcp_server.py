@@ -8,35 +8,10 @@ import pytest
 
 from social_listening_pipeline import db
 from social_listening_pipeline.mcp_server import TOOLS, Server, serve
-from social_listening_pipeline.models import Comment, Creator, Transcript, Video
+from social_listening_pipeline.models import Comment
 
 # 2026-01-13 12:00 北京时间
 PUBLISHED = 1768276800
-
-
-@pytest.fixture
-def library(conn, tmp_path):
-    data_dir = tmp_path / "data"
-    config = tmp_path / "config.toml"
-    config.write_text(f'data_dir = "{data_dir}"\n', encoding="utf-8")
-    db.upsert_creator(conn, Creator("bilibili", "u1", "贵州公考"))
-    db.upsert_video(conn, Video(
-        "bilibili", "BV1", "https://b/BV1", "一个视频讲清楚贵州省考", creator_id="u1",
-        published_at=PUBLISHED, likes=261, raw={"description": "省考扫盲"},
-    ))
-    long_text = "开场寒暄。" + "这里讲申论。" * 3 + "中间" * 2000 + "结尾讲进面分数。"
-    db.save_transcript(conn, Transcript("bilibili", "BV1", long_text, "platform_subtitle", "zh"))
-    db.replace_comments(conn, "bilibili", "BV1", [
-        Comment("bilibili", "BV1", "c1", "进面了！", likes=5, author_name="甲"),
-        Comment("bilibili", "BV1", "c2", "求资料", likes=50, author_name="乙"),
-    ])
-    db.upsert_video(conn, Video(
-        "xiaohongshu", "n1", "https://x/n1", "#贵州省考[话题]# 日常",
-        raw={"desc": "#贵州省考[话题]# 今天去爬山"},
-    ))
-    db.upsert_video(conn, Video("douyin", "d1", "https://d/d1", "无关" * 100))
-    conn.commit()
-    return Server(config)
 
 
 def call(server, name, args=None):
@@ -68,6 +43,21 @@ def test_search_counts_everything_but_returns_limit(library):
     out = call(library, "search_videos", {"query": "贵州省考", "limit": 1})
     assert out["matched_videos"] == 2 and out["returned"] == 1
     assert out["by_platform"] == {"B站": 1, "小红书": 1}
+
+
+def test_search_pages_past_the_limit(library):
+    first = call(library, "search_videos", {"query": "贵州省考", "limit": 1})
+    assert first["matched_videos"] > 1 and first["offset"] == 0 and first["next_offset"] == 1
+    seen = [(r["platform"], r["video_id"]) for r in first["results"]]
+    offset = first["next_offset"]
+    while offset is not None:
+        page = call(library, "search_videos", {"query": "贵州省考", "limit": 1, "offset": offset})
+        assert page["offset"] == offset and page["matched_videos"] == first["matched_videos"]
+        seen += [(r["platform"], r["video_id"]) for r in page["results"]]
+        offset = page["next_offset"]
+    assert len(seen) == len(set(seen)) == first["matched_videos"]
+    past = call(library, "search_videos", {"query": "贵州省考", "offset": 999})
+    assert past["results"] == [] and past["next_offset"] is None
 
 
 def test_search_hints_when_nothing_or_only_leads(library):
@@ -203,6 +193,24 @@ def test_bad_config_is_reported_per_call(tmp_path):
     assert "配置有问题" in error_text(server, "library_overview", {})
 
 
+def external_assets(html: str) -> list[str]:
+    """真正的标签里引用的外部脚本和样式（脚本内容里的字符串不算）。"""
+    from html.parser import HTMLParser
+
+    found: list[str] = []
+
+    class Parser(HTMLParser):
+        def handle_starttag(self, tag, attrs):
+            a = dict(attrs)
+            if tag == "script" and a.get("src"):
+                found.append(a["src"])
+            if tag == "link" and a.get("rel") == "stylesheet":
+                found.append(a.get("href") or "")
+
+    Parser().feed(html)
+    return found
+
+
 def rpc(server, message):
     reply = server.respond(json.dumps(message, ensure_ascii=False))
     return reply
@@ -213,7 +221,8 @@ def test_protocol_handshake_and_tool_list(library):
                           "params": {"protocolVersion": "2025-06-18"}})
     result = reply["result"]
     assert result["protocolVersion"] == "2025-06-18"
-    assert result["capabilities"] == {"tools": {"listChanged": False}}
+    assert result["capabilities"]["tools"] == {"listChanged": False}
+    assert "resources" in result["capabilities"]
     assert "search_videos" in result["instructions"]
     unknown = rpc(library, {"jsonrpc": "2.0", "id": 2, "method": "initialize",
                             "params": {"protocolVersion": "1999-01-01"}})
@@ -384,3 +393,63 @@ def test_malformed_requests(library, message, code):
 
 def test_client_responses_are_ignored(library):
     assert rpc(library, {"jsonrpc": "2.0", "id": 7, "result": {}}) is None
+
+
+def test_open_workbench_returns_first_page_and_short_text(library):
+    result = library.call_tool("open_workbench", {"query": "贵州省考"})
+    value = result["structuredContent"]
+    assert value["query"] == "贵州省考" and value["search"]["matched_videos"] == 2
+    # 给助手的文字只是摘要，结果在面板里
+    text = result["content"][0]["text"]
+    assert "检索面板" in text and "results" not in text
+    assert result["_meta"]["ui"]["resourceUri"] == "ui://social-listening/workbench"
+    empty = library.call_tool("open_workbench", {})["structuredContent"]
+    assert empty == {"query": "", "platform": None, "search": None}
+
+
+def test_workbench_tool_and_resource_are_linked(library):
+    tools = rpc(library, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"]
+    tool = next(t for t in tools if t["name"] == "open_workbench")
+    uri = tool["_meta"]["ui"]["resourceUri"]
+    assert tool["_meta"]["ui/resourceUri"] == uri
+    listed = rpc(library, {"jsonrpc": "2.0", "id": 2, "method": "resources/list"})["result"]
+    assert [r["uri"] for r in listed["resources"]] == [uri]
+    read = rpc(library, {"jsonrpc": "2.0", "id": 3, "method": "resources/read",
+                         "params": {"uri": uri}})["result"]["contents"][0]
+    assert read["mimeType"] == "text/html;profile=mcp-app"
+    assert read["_meta"]["ui"]["permissions"] == {"clipboardWrite": {}}
+    assert read["text"].lstrip().lower().startswith("<!doctype html>")
+    # 自包含：面板里不能再从外面加载脚本和样式
+    assert external_assets(read["text"]) == []
+    missing = rpc(library, {"jsonrpc": "2.0", "id": 4, "method": "resources/read",
+                            "params": {"uri": "ui://other"}})
+    assert missing["error"]["code"] == -32602
+
+
+@pytest.mark.parametrize("args,expected", [
+    ({"platform": "weibo"}, "不认识的平台"),
+    ({"query": 3}, "要是文字"),
+    ({"topic": "x"}, "不支持参数"),
+])
+def test_open_workbench_validates_arguments(library, args, expected):
+    assert expected in error_text(library, "open_workbench", args)
+
+
+def test_open_workbench_blank_query_and_platform_filter(library):
+    blank = library.call_tool("open_workbench", {"query": "   "})["structuredContent"]
+    assert blank["search"] is None
+    only = library.call_tool("open_workbench", {"query": "贵州省考", "platform": "xiaohongshu"})
+    found = only["structuredContent"]["search"]
+    assert found["matched_videos"] == 1 and found["results"][0]["platform"] == "xiaohongshu"
+
+
+def test_missing_page_is_a_protocol_error(library, monkeypatch):
+    from social_listening_pipeline import mcp_server
+
+    def missing():
+        raise mcp_server._RpcError(-32603, "界面文件ui/index.html还没构建")
+
+    monkeypatch.setattr(mcp_server, "_workbench_html", missing)
+    reply = rpc(library, {"jsonrpc": "2.0", "id": 1, "method": "resources/read",
+                          "params": {"uri": mcp_server.UI_URI}})
+    assert reply["error"]["code"] == -32603 and "构建" in reply["error"]["message"]
