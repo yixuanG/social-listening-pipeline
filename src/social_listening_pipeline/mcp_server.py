@@ -221,12 +221,12 @@ class ToolError(Exception):
 
 
 class Library:
-    def __init__(self, config_path: Path | None = None) -> None:
+    def __init__(self, config_path: Path | None = None, db_path: Path | None = None) -> None:
         self.config_path = config_path
+        self.db_path = db_path
 
     def open(self) -> sqlite3.Connection:
-        cfg = self._config()
-        path = cfg.db_path
+        path = self.db_path.expanduser() if self.db_path is not None else self._config().db_path
         if not path.exists():
             raise ToolError(f"资料库还没有建：{path}。先在命令行运行一次 cpipe init")
         conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
@@ -251,6 +251,9 @@ class Library:
 
     def name(self) -> str:
         """数据目录名；目录就叫data时用上一级的名字，好分清是哪个库。"""
+        if self.db_path is not None:
+            data_dir = self.db_path.expanduser().resolve().parent
+            return data_dir.parent.name if data_dir.name == "data" else data_dir.name
         try:
             data_dir = self._config().data_dir
         except ToolError:
@@ -933,8 +936,8 @@ def _tool_result(value: Any = None, error: str | None = None) -> dict:
 
 
 class Server:
-    def __init__(self, config_path: Path | None = None) -> None:
-        self.library = Library(config_path)
+    def __init__(self, config_path: Path | None = None, db_path: Path | None = None) -> None:
+        self.library = Library(config_path, db_path=db_path)
 
     def call_tool(self, name: str, args: dict) -> dict:
         if name != "library_overview" and name not in HANDLERS:
@@ -1038,6 +1041,12 @@ class Server:
 
 
 def _workbench_html() -> str:
+    local_ui = Path(__file__).resolve().parent / "ui" / "index.html"
+    if local_ui.is_file():
+        try:
+            return local_ui.read_text(encoding="utf-8")
+        except OSError as e:
+            raise _RpcError(-32603, "界面文件ui/index.html读取失败") from e
     try:
         from importlib import resources
 
@@ -1062,14 +1071,19 @@ def _version() -> str:
         return "0.0.0"
 
 
-def serve(config_path: Path | None = None, stdin=None, stdout=None) -> int:
+def serve(
+    config_path: Path | None = None,
+    stdin=None,
+    stdout=None,
+    db_path: Path | None = None,
+) -> int:
     """按字节读写、统一用UTF-8，读到输入结束为止。
 
     标准输出只写协议消息：处理期间任何print都改写到标准错误。
     """
     stdin = stdin if stdin is not None else sys.stdin.buffer
     out = stdout if stdout is not None else sys.stdout.buffer
-    server = Server(config_path)
+    server = Server(config_path, db_path=db_path)
     with contextlib.redirect_stdout(sys.stderr):
         for raw in stdin:
             line = raw.decode("utf-8", errors="replace")

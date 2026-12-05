@@ -26,6 +26,12 @@ MAX_BODY = 64 * 1024
 
 
 def page_html() -> str | None:
+    local_ui = Path(__file__).resolve().parent / "ui" / "index.html"
+    if local_ui.is_file():
+        try:
+            return local_ui.read_text(encoding="utf-8")
+        except OSError:
+            return None
     try:
         return resources.files(__package__).joinpath("ui/index.html").read_text(encoding="utf-8")
     except (FileNotFoundError, OSError):
@@ -130,19 +136,30 @@ def make_handler(server: mcp_server.Server, port_holder: dict, token: str):
     return Handler
 
 
-def make_server(config_path: Path | None, port: int = 0) -> ThreadingHTTPServer:
+def make_server(
+    config_path: Path | None,
+    port: int = 0,
+    db_path: Path | None = None,
+) -> ThreadingHTTPServer:
     holder: dict = {"port": port}
     token = secrets.token_urlsafe(24)
-    httpd = ThreadingHTTPServer(("127.0.0.1", port),
-                                make_handler(mcp_server.Server(config_path), holder, token))
+    httpd = ThreadingHTTPServer(
+        ("127.0.0.1", port),
+        make_handler(mcp_server.Server(config_path, db_path=db_path), holder, token),
+    )
     httpd.token = token  # type: ignore[attr-defined]  # 测试要用
     holder["port"] = httpd.server_address[1]
     return httpd
 
 
-def serve(config_path: Path | None, port: int = 8765, open_browser: bool = True) -> int:
+def serve(
+    config_path: Path | None,
+    port: int = 8765,
+    open_browser: bool = True,
+    db_path: Path | None = None,
+) -> int:
     try:
-        httpd = make_server(config_path, port)
+        httpd = make_server(config_path, port, db_path=db_path)
     except OSError as e:
         print(f"端口{port}用不了（{e.strerror}）。换一个：cpipe ui --port 8766", file=sys.stderr)
         return 2
