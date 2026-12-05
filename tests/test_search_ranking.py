@@ -51,7 +51,7 @@ def test_content_ranks_before_tags_and_comments_before_applying_limit(conn):
     ],
 )
 def test_platform_tags_remain_literal_hits_in_title_and_caption(conn, platform, text, query):
-    video = Video(platform, "1", "url", text, raw={"desc": text})
+    video = Video(platform, "1", "url", text, raw={"desc": f"补充说明 {text}"})
     db.upsert_video(conn, video)
 
     (result,) = search(conn, query)
@@ -67,7 +67,7 @@ def test_platform_tags_remain_literal_hits_in_title_and_caption(conn, platform, 
 def test_title_and_caption_excerpts_prefer_first_body_match(conn, platform, tag):
     gap = "过渡" * 40
     text = f"{tag}，{gap}首先讲贵州真题。{gap}再讲贵州考点。{tag}"
-    db.upsert_video(conn, Video(platform, "1", "url", text, raw={"desc": text}))
+    db.upsert_video(conn, Video(platform, "1", "url", text, raw={"desc": f"{text} 补充说明"}))
 
     (result,) = search(conn, "贵州")
     assert [h.field for h in result.hits] == ["title", "caption"]
