@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -205,7 +206,7 @@ def _seed_smoke_db(db_path: Path) -> None:
     from social_listening_pipeline import db
     from social_listening_pipeline.models import Comment, Creator, Transcript, Video
 
-    with db.connect(db_path) as conn:
+    with contextlib.closing(db.connect(db_path)) as conn:
         db.init(conn)
         db.upsert_creator(conn, Creator(platform="douyin", creator_id="c1", name="示例老师"))
         db.upsert_video(conn, Video(
@@ -234,8 +235,10 @@ def _seed_smoke_db(db_path: Path) -> None:
         conn.execute("PRAGMA journal_mode=DELETE")
         conn.execute("VACUUM")
     # 确保可以只读打开
-    conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
-    conn.close()
+    with contextlib.closing(
+        sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
+    ):
+        pass
 
 
 def _smoke_test_runtime(out_dir: Path, python_exe: Path) -> None:
