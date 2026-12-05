@@ -269,7 +269,21 @@ def _smoke_test_runtime(out_dir: Path, python_exe: Path) -> None:
         checked = json.loads(proc1.stdout)
         assert checked["ok"] is True and checked["tools"] == 7 and checked["total_videos"] == 1
 
-        # 2. install-workbuddy 命令（内部会真实拉起 stdio MCP 子进程握手并测工具和检索面板）
+        # 2. tool 命令（无 MCP 时的命令行查库兜底）
+        proc_tool = subprocess.run(
+            [
+                str(bundled_py), "-I", "-u", str(run_py),
+                "tool", "topic_brief", "--db", str(db_path), "--query", "申论",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=True,
+        )
+        brief = json.loads(proc_tool.stdout)
+        assert brief["evidence_videos"] == 1 and brief["questions_total"] == 1
+
+        # 3. install-workbuddy 命令（注册本地插件 + 写入 mcp.json + 拉起 stdio MCP 握手自检）
         proc2 = subprocess.run(
             [
                 str(bundled_py), "-I", "-u", str(run_py),
@@ -281,10 +295,14 @@ def _smoke_test_runtime(out_dir: Path, python_exe: Path) -> None:
             check=True,
         )
         installed = json.loads(proc2.stdout)
-        assert installed["ok"] is True
+        assert installed["ok"] is True and installed["cli_fallback_ok"] is True
         assert installed["tools"] == 7 and installed["total_videos"] == 1
         assert (wb_dir / "mcp.json").is_file()
-        assert (wb_dir / "skills" / "social-topic-assistant" / "SKILL.md").is_file()
+        assert (wb_dir / "settings.json").is_file()
+        assert (wb_dir / "plugins" / "installed_plugins.json").is_file()
+        cache_dir = Path(installed["plugin_cache_dir"])
+        assert (cache_dir / ".codebuddy-plugin" / "plugin.json").is_file()
+        assert (cache_dir / "skills" / "social-topic-assistant" / "SKILL.md").is_file()
         print("Smoke test passed:", json.dumps(installed, ensure_ascii=False), flush=True)
 
 

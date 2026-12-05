@@ -46,7 +46,7 @@ def test_server_direct_db_path(tmp_path):
     assert out["structuredContent"]["library"] == "demo"
 
 
-def test_demo_main_check_and_install_workbuddy(tmp_path, capsys):
+def test_demo_main_tool_and_install_local_plugin(tmp_path, capsys):
     root = tmp_path / "SocialTopicDemo"
     db_path = _seed_db(root / "data" / "pipeline.db")
     (root / "app").mkdir(parents=True)
@@ -59,7 +59,9 @@ def test_demo_main_check_and_install_workbuddy(tmp_path, capsys):
     )
     skill_dir = root / "skill" / "social-topic-assistant"
     skill_dir.mkdir(parents=True)
-    (skill_dir / "SKILL.md").write_text("# test skill\n", encoding="utf-8")
+    (skill_dir / "SKILL.md").write_text(
+        "# 抖音选题助手\n\n简介\n\n## 第一步\n内容\n", encoding="utf-8"
+    )
 
     assert demo_main.main(["check", "--db", str(db_path)]) == 0
     checked = json.loads(capsys.readouterr().out)
@@ -67,12 +69,25 @@ def test_demo_main_check_and_install_workbuddy(tmp_path, capsys):
     assert checked["total_videos"] == 1
     assert checked["tools"] == 7
 
+    assert demo_main.main(["tool", "topic_brief", "--db", str(db_path), "--query", "申论"]) == 0
+    brief = json.loads(capsys.readouterr().out)
+    assert brief["evidence_videos"] == 1
+    assert brief["questions_total"] == 1
+
     wb_dir = tmp_path / "workbuddy"
     wb_dir.mkdir()
     (wb_dir / "mcp.json").write_text(
         json.dumps({"mcpServers": {"keep-me": {"command": "echo"}}}),
         encoding="utf-8",
     )
+    (wb_dir / "settings.json").write_text(
+        json.dumps({"enabledPlugins": {"other@official": True}}),
+        encoding="utf-8",
+    )
+    stale_skill = wb_dir / "skills" / "social-topic-assistant"
+    stale_skill.mkdir(parents=True)
+    (stale_skill / "SKILL.md").write_text("old", encoding="utf-8")
+
     assert demo_main.main([
         "install-workbuddy",
         "--root",
@@ -82,11 +97,39 @@ def test_demo_main_check_and_install_workbuddy(tmp_path, capsys):
     ]) == 0
     installed = json.loads(capsys.readouterr().out)
     assert installed["ok"] is True
+    assert installed["cli_fallback_ok"] is True
     assert installed["total_videos"] == 1
     assert installed["tools"] == 7
-    assert (wb_dir / "skills" / "social-topic-assistant" / "SKILL.md").read_text(
+    assert installed["plugin_key"] == "social-topic-assistant@workbuddy-plugins-local"
+
+    # 旧的单独技能副本已清理，避免在「技能」和「插件」两处重复
+    assert not stale_skill.exists()
+
+    # 本地插件目录和缓存均已写入，且 SKILL.md 注入了本机命令行查库兜底
+    cache_dir = Path(installed["plugin_cache_dir"])
+    assert (cache_dir / ".codebuddy-plugin" / "plugin.json").is_file()
+    assert (cache_dir / "ai.workbuddy" / "assets" / "icon.svg").is_file()
+    assert (cache_dir / ".mcp.json").is_file()
+    installed_skill = (cache_dir / "skills" / "social-topic-assistant" / "SKILL.md").read_text(
         encoding="utf-8"
-    ) == "# test skill\n"
+    )
+    assert "tool topic_brief" in installed_skill
+    assert str(db_path.resolve()) in installed_skill
+
+    # settings.json / installed_plugins.json / known_marketplaces.json / mcp.json 全部安全合并
+    settings = json.loads((wb_dir / "settings.json").read_text(encoding="utf-8"))
+    assert settings["enabledPlugins"]["other@official"] is True
+    assert settings["enabledPlugins"]["social-topic-assistant@workbuddy-plugins-local"] is True
+    assert "workbuddy-plugins-local" in settings["extraKnownMarketplaces"]
+    assert (wb_dir / "settings.json.bak").is_file()
+
+    ip = json.loads((wb_dir / "plugins" / "installed_plugins.json").read_text(encoding="utf-8"))
+    assert ip["plugins"]["social-topic-assistant@workbuddy-plugins-local"][0]["installPath"] == str(
+        cache_dir
+    )
+    seen = json.loads((wb_dir / "plugins" / ".local-plugins-seen.json").read_text(encoding="utf-8"))
+    assert "social-topic-assistant" in seen
+
     assert (wb_dir / "mcp.json.bak").is_file()
     saved = json.loads((wb_dir / "mcp.json").read_text(encoding="utf-8"))
     assert "keep-me" in saved["mcpServers"]
