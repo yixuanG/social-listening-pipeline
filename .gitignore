@@ -30,3 +30,9 @@ dist/
 build/
 
 .DS_Store
+/.idea/.gitignore
+/.idea/misc.xml
+/.idea/modules.xml
+/.idea/inspectionProfiles/profiles_settings.xml
+/.idea/social-listening-pipeline.iml
+/.idea/vcs.xml
