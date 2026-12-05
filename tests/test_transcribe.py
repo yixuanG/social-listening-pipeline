@@ -406,7 +406,6 @@ def test_ctrl_c_swallowed_by_a_database_wait_still_stops_the_batch(conn, tmp_pat
 
     不能因此接着转下一条，必须停下。
     """
-    import os
     import signal
     import sqlite3
 
@@ -416,7 +415,7 @@ def test_ctrl_c_swallowed_by_a_database_wait_still_stops_the_batch(conn, tmp_pat
     def interrupted_while_waiting(conn_, platform, video_id, error):
         # 模拟：信号到达，处理函数照常抛出打断，但被数据库那一层吃掉，换成了库忙错误
         try:
-            os.kill(os.getpid(), signal.SIGINT)
+            signal.raise_signal(signal.SIGINT)
             for _ in range(1000):
                 pass
         except KeyboardInterrupt:
@@ -495,7 +494,6 @@ def test_interrupt_in_the_middle_of_recording_failure_leaves_nothing(conn, tmp_p
 
 def test_interrupt_caught_elsewhere_still_prevents_saving_the_last_item(conn, tmp_path):
     """处理函数没有抛出打断（比如调用方自己装的函数只是记一笔）：最后一条也不能照常存下。"""
-    import os
     import signal
 
     add(conn, tmp_path, "BV1")
@@ -504,7 +502,7 @@ def test_interrupt_caught_elsewhere_still_prevents_saving_the_last_item(conn, tm
 
     class InterruptedDuringLast(Fake):
         def transcribe(self, audio_path):
-            os.kill(os.getpid(), signal.SIGINT)
+            signal.raise_signal(signal.SIGINT)
             for _ in range(1000):
                 pass
             return super().transcribe(audio_path)
@@ -518,7 +516,6 @@ def test_interrupt_caught_elsewhere_still_prevents_saving_the_last_item(conn, tm
 
 
 def test_ignored_sigint_stays_ignored(conn, tmp_path):
-    import os
     import signal
 
     add(conn, tmp_path, "BV1")
@@ -526,7 +523,7 @@ def test_ignored_sigint_stays_ignored(conn, tmp_path):
 
     class SignalDuring(Fake):
         def transcribe(self, audio_path):
-            os.kill(os.getpid(), signal.SIGINT)
+            signal.raise_signal(signal.SIGINT)
             return super().transcribe(audio_path)
 
     try:

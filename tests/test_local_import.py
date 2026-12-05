@@ -114,7 +114,7 @@ def test_bad_manifest_names_the_line_and_imports_nothing(
         LocalCollector(folder, "channels")
     # 走命令也一样：前面几行再正常，也一条都不导入
     config = tmp_path / "config.toml"
-    config.write_text(f'data_dir = "{tmp_path / "data"}"\n', encoding="utf-8")
+    config.write_text(f'data_dir = "{(tmp_path / "data").as_posix()}"\n', encoding="utf-8")
     monkeypatch.setenv("SOCIAL_LISTENING_PIPELINE_CONFIG", str(config))
     assert cli.main(["import", str(folder)]) == 2
     assert db.counts(conn)["videos"] == 0 and word.split("：")[-1][:4] in capsys.readouterr().err
@@ -145,8 +145,13 @@ def test_missing_ffprobe_only_leaves_the_duration_empty(conn, folder, tmp_path, 
 def test_links_pointing_outside_are_ignored_and_duplicates_count_once(folder, tmp_path):
     outside = tmp_path / "外面.mp4"
     outside.write_bytes(b"x")
-    (folder / "指到外面.mp4").symlink_to(outside)
-    (folder / "又一个名字.mp4").symlink_to(folder / "第一条.mp4")
+    try:
+        (folder / "指到外面.mp4").symlink_to(outside)
+        (folder / "又一个名字.mp4").symlink_to(folder / "第一条.mp4")
+    except OSError as e:
+        if getattr(e, "winerror", None) == 1314:
+            pytest.skip("Windows未开启开发者模式，没有创建符号链接的权限")
+        raise
     assert [p.name for p in local_import.find_files(folder)] == ["第一条.mp4", "第二条.MOV"]
 
 
@@ -164,7 +169,7 @@ def test_data_folder_itself_cannot_be_imported(conn, cfg, tmp_path, monkeypatch,
     (data / "audio" / "channels").mkdir(parents=True)
     (data / "audio" / "channels" / "x.mp3").write_bytes(b"x")
     config = tmp_path / "config.toml"
-    config.write_text(f'data_dir = "{data}"\n', encoding="utf-8")
+    config.write_text(f'data_dir = "{data.as_posix()}"\n', encoding="utf-8")
     monkeypatch.setenv("SOCIAL_LISTENING_PIPELINE_CONFIG", str(config))
     for target in (data, data / "audio", tmp_path):
         assert cli.main(["import", str(target)]) == 2
@@ -172,16 +177,17 @@ def test_data_folder_itself_cannot_be_imported(conn, cfg, tmp_path, monkeypatch,
 
 
 def test_import_waits_its_turn_when_a_collect_is_running(conn, cfg, folder, tmp_path, monkeypatch):
-    import fcntl
-
     data = tmp_path / "data"
     config = tmp_path / "config.toml"
-    config.write_text(f'data_dir = "{data}"\n', encoding="utf-8")
+    config.write_text(f'data_dir = "{data.as_posix()}"\n', encoding="utf-8")
     monkeypatch.setenv("SOCIAL_LISTENING_PIPELINE_CONFIG", str(config))
-    with (data / "collect.lock").open("w") as held:
-        fcntl.flock(held, fcntl.LOCK_EX)
+    with cli.acquire_collect_lock(data):
         assert cli.main(["import", str(folder)]) == 2
+        assert cli.main(["collect", "bilibili", "--video", "BV13x41117TL"]) == 2
     assert db.counts(conn)["videos"] == 0
+    # 锁释放后可以重新获取并正常导入
+    assert cli.main(["import", str(folder)]) == 0
+    assert db.counts(conn)["videos"] == 2
 
 
 def test_source_file_gone_before_audio_step_is_skipped_not_fatal(conn, cfg, folder):
@@ -203,7 +209,7 @@ def test_command_reports_and_handles_an_empty_or_missing_folder(
     conn, cfg, folder, tmp_path, monkeypatch, capsys
 ):
     config = tmp_path / "config.toml"
-    config.write_text(f'data_dir = "{tmp_path / "data"}"\n', encoding="utf-8")
+    config.write_text(f'data_dir = "{(tmp_path / "data").as_posix()}"\n', encoding="utf-8")
     monkeypatch.setenv("SOCIAL_LISTENING_PIPELINE_CONFIG", str(config))
     assert cli.main(["import", str(folder), "--creator", "老王"]) == 0
     out = capsys.readouterr().out

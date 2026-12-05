@@ -1,17 +1,27 @@
 import importlib.util
+import shutil
 import subprocess
+import sys
 from pathlib import Path
 
+import pytest
+
 SCRIPT = Path(__file__).parents[1] / "scripts" / "check_no_data.py"
+_HAS_GIT = shutil.which("git") is not None
 
 
 def check(tmp_path, files: dict[str, str]) -> tuple[int, str]:
+    if not _HAS_GIT:
+        pytest.skip("环境里没有git命令")
     subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
     for name, text in files.items():
         f = tmp_path / name
         f.parent.mkdir(parents=True, exist_ok=True)
-        f.write_text(text)
-    r = subprocess.run(["python3", str(SCRIPT)], cwd=tmp_path, capture_output=True, text=True)
+        f.write_text(text, encoding="utf-8")
+    r = subprocess.run(
+        [sys.executable, str(SCRIPT)], cwd=tmp_path, capture_output=True, text=True,
+        encoding="utf-8", errors="replace",
+    )
     return r.returncode, r.stdout
 
 

@@ -718,8 +718,10 @@ def cli_env(tmp_path, monkeypatch):
     from social_listening_pipeline import browser
 
     config = tmp_path / "config.toml"
-    config.write_text(f'data_dir = "{tmp_path / "data"}"\n[limits]\ndelay_min_seconds = 0\n'
-                      "delay_max_seconds = 0\n", encoding="utf-8")
+    config.write_text(
+        f'data_dir = "{(tmp_path / "data").as_posix()}"\n[limits]\ndelay_min_seconds = 0\n'
+        "delay_max_seconds = 0\n", encoding="utf-8",
+    )
     monkeypatch.setenv("SOCIAL_LISTENING_PIPELINE_CONFIG", str(config))
     page = FakePage()
     opened = FakeBrowser(page)

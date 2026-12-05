@@ -185,7 +185,8 @@ def test_real_browser_reads_state_and_the_pages_own_api_replies(site, tmp_path):
         more = page.responses("/api/more", settle=1.5)
         assert [r["status"] for r in more] == [461]
         assert page.evaluate("navigator.webdriver") is False  # 网页看不出是程序在操作
-    assert (tmp_path / "profile").stat().st_mode & 0o777 == 0o700
+    if os.name != "nt":
+        assert (tmp_path / "profile").stat().st_mode & 0o777 == 0o700
 
 
 def reply(n: int, result=None) -> bytes:

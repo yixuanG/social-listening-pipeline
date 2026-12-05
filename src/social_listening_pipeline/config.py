@@ -97,9 +97,24 @@ class ConfigError(Exception):
     pass
 
 
+LOCAL_CONFIG_NAMES = (Path("config.toml"), Path(".config/config.toml"))
+
+
 def config_path() -> Path:
-    path = os.environ.get("SOCIAL_LISTENING_PIPELINE_CONFIG", DEFAULT_CONFIG_PATH)
-    return Path(path).expanduser()
+    env = os.environ.get("SOCIAL_LISTENING_PIPELINE_CONFIG")
+    if env:
+        return Path(env).expanduser()
+    roots: list[Path] = []
+    for root in (Path.cwd(), REPO_ROOT):
+        resolved = root.resolve()
+        if resolved not in roots:
+            roots.append(resolved)
+    for root in roots:
+        for rel in LOCAL_CONFIG_NAMES:
+            candidate = root / rel
+            if candidate.is_file():
+                return candidate
+    return DEFAULT_CONFIG_PATH.expanduser()
 
 
 def load(path: Path | None = None) -> Config:
@@ -108,8 +123,17 @@ def load(path: Path | None = None) -> Config:
         raise ConfigError(
             f"找不到配置文件：{path}\n请把仓库里的config.example.toml复制到这个位置再修改。"
         )
-    with path.open("rb") as f:
-        raw = tomllib.load(f)
+    try:
+        with path.open("rb") as f:
+            raw = tomllib.load(f)
+    except tomllib.TOMLDecodeError as e:
+        hint = ""
+        if any(w in str(e) for w in ("\\", "escape", "Invalid hex")):
+            hint = (
+                "\n提示：Windows路径里的反斜杠在双引号里会被当成转义符，"
+                "请改用单引号（例如 'C:\\Users\\...'）或正斜杠（\"C:/Users/...\"）。"
+            )
+        raise ConfigError(f"配置文件格式不对（{path}）：{e}{hint}") from e
     if "data_dir" not in raw:
         raise ConfigError(f"{path}里缺少data_dir")
     data_dir = Path(raw["data_dir"]).expanduser().resolve()

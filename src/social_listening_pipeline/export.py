@@ -33,8 +33,18 @@ def _fmt_time(ts: int | None) -> str:
     return datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M") if ts else ""  # 本机时区
 
 
+_WIN_RESERVED = {
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
+
+
 def _safe_name(text: str) -> str:
-    return re.sub(r'[\\/:*?"<>|\s]+', "_", text).strip("_")[:60]
+    name = re.sub(r'[\\/:*?"<>|\s]+', "_", text).strip("._")[:60].rstrip(".")
+    if name.upper() in _WIN_RESERVED:
+        name = f"_{name}"
+    return name
 
 
 def _rows(

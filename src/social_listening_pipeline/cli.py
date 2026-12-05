@@ -5,7 +5,8 @@ from __future__ import annotations
 import argparse
 import signal
 import sys
-from contextlib import closing
+from contextlib import closing, contextmanager
+from pathlib import Path
 
 from . import config as config_mod
 from . import db, export
@@ -131,7 +132,9 @@ def on_stop_signal(signum, frame) -> None:
     runner.request_stop()
 
 
-STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT)
+STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT) + (
+    (signal.SIGBREAK,) if hasattr(signal, "SIGBREAK") else ()
+)
 
 
 def install_stop_handlers() -> dict:
@@ -144,12 +147,28 @@ def restore_handlers(previous: dict) -> None:
         signal.signal(sig, handler)
 
 
+class CollectLockBusy(Exception):
+    """已经有一个采集或导入任务在运行。"""
+
+
+@contextmanager
+def acquire_collect_lock(data_dir: Path):
+    """获取跨平台采集/导入互斥锁（非阻塞）。退出块时自动释放。"""
+    from filelock import FileLock, Timeout
+
+    data_dir.mkdir(parents=True, exist_ok=True)
+    lock = FileLock(data_dir / "collect.lock")
+    try:
+        lock.acquire(timeout=0)
+    except Timeout as e:
+        raise CollectLockBusy from e
+    try:
+        yield lock
+    finally:
+        lock.release()
+
+
 def cmd_collect(cfg: config_mod.Config, args: argparse.Namespace) -> int:
-    import fcntl
-
-    from . import pipeline, runner
-    from .throttle import Throttle
-
     if not (args.creator or args.topic or args.video):
         print("至少给一个：--creator、--topic、--video", file=sys.stderr)
         return 2
@@ -158,13 +177,17 @@ def cmd_collect(cfg: config_mod.Config, args: argparse.Namespace) -> int:
         return 2
 
     # 同一时间只允许一个采集在跑：两个一起跑会重复请求，间隔也不作数
-    cfg.data_dir.mkdir(parents=True, exist_ok=True)
-    lock = (cfg.data_dir / "collect.lock").open("w")
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
+        with acquire_collect_lock(cfg.data_dir):
+            return _run_collect(cfg, args)
+    except CollectLockBusy:
         print("已经有一个采集在运行，等它结束再试。", file=sys.stderr)
         return 2
+
+
+def _run_collect(cfg: config_mod.Config, args: argparse.Namespace) -> int:
+    from . import pipeline, runner
+    from .throttle import Throttle
 
     runner.reset_stop()  # 同一个进程里上一次采集留下的停止记号不带到这一次
     opened = None  # 这次采集开的浏览器窗口（只有小红书用）
@@ -250,11 +273,7 @@ def cmd_collect(cfg: config_mod.Config, args: argparse.Namespace) -> int:
 
 def cmd_import(cfg: config_mod.Config, args: argparse.Namespace) -> int:
     """把一个文件夹里已经下好的视频登记进库。不联网。"""
-    import fcntl
-    from pathlib import Path
-
-    from . import local_import, pipeline, runner
-    from .throttle import Throttle
+    from . import local_import
 
     folder = Path(args.folder).expanduser().resolve()
     data = cfg.data_dir.resolve()
@@ -272,13 +291,18 @@ def cmd_import(cfg: config_mod.Config, args: argparse.Namespace) -> int:
         print("这个文件夹里没有找到视频或音频文件。", file=sys.stderr)
         return 2
     # 和采集共用一把锁：两个一起跑会抢同一个转码中的文件
-    cfg.data_dir.mkdir(parents=True, exist_ok=True)
-    lock = (cfg.data_dir / "collect.lock").open("w")
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
+        with acquire_collect_lock(cfg.data_dir):
+            return _run_import(cfg, collector, refs)
+    except CollectLockBusy:
         print("已经有一个采集或导入在运行，等它结束再试。", file=sys.stderr)
         return 2
+
+
+def _run_import(cfg: config_mod.Config, collector, refs: list[str]) -> int:
+    from . import pipeline, runner
+    from .throttle import Throttle
+
     runner.reset_stop()
     previous = install_stop_handlers()
     try:
@@ -494,6 +518,15 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.command == "mcp":
         return cmd_mcp(args)
+    if sys.platform == "win32":
+        # Windows非UTF-8控制台下避免标题/评论里的emoji或生僻字触发编码异常
+        for stream in (sys.stdout, sys.stderr):
+            reconfigure = getattr(stream, "reconfigure", None)
+            if reconfigure is not None:
+                try:
+                    reconfigure(encoding="utf-8", errors="replace")
+                except (OSError, ValueError):
+                    pass
     if args.command == "ui":
         from pathlib import Path
 
