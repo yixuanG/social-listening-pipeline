@@ -137,3 +137,24 @@ def test_rebuild_repairs_index_idempotently_without_committing_outer_work(conn):
     for _ in range(2):
         assert rebuild(conn) == 1 and not conn.in_transaction
         assert search(conn, "手改") and not search(conn, "旧标题") and not search(conn, "过时")
+
+
+def test_search_skips_caption_when_normalized_text_matches_title(conn):
+    db.upsert_video(
+        conn,
+        Video("douyin", "1", "url1", "贵州省考怎么选岗", raw={"desc": "  贵州省考怎么选岗\n"}),
+    )
+    db.upsert_video(
+        conn,
+        Video("douyin", "2", "url2", "ＡＩ申论", raw={"desc": "ai申论"}),
+    )
+    db.upsert_video(
+        conn,
+        Video("bilibili", "3", "url3", "贵州省考复盘", raw={"description": "详细讲贵州省考"}),
+    )
+    (dy_same,) = search(conn, "贵州省考", platform="douyin")
+    assert [h.field for h in dy_same.hits] == ["title"]
+    (dy_norm,) = search(conn, "ai", platform="douyin")
+    assert [h.field for h in dy_norm.hits] == ["title"]
+    (bili_diff,) = search(conn, "贵州省考", platform="bilibili")
+    assert [h.field for h in bili_diff.hits] == ["title", "caption"]
