@@ -5,7 +5,9 @@ description = "把B站、抖音、小红书、视频号上指定博主或主题�
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11"
-dependencies = []
+dependencies = [
+    "filelock>=3.16",
+]
 
 [project.optional-dependencies]
 # 本机语音转文字，只在Apple芯片的Mac上可用。安装：uv sync --extra asr-mlx

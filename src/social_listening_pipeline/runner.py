@@ -6,6 +6,7 @@ import os
 import shutil
 import signal
 import subprocess
+import sys
 import threading
 import time
 from collections.abc import Sequence
@@ -14,6 +15,7 @@ from pathlib import Path
 
 from .errors import ToolMissing
 
+_IS_WINDOWS = sys.platform == "win32"
 _DRAIN_SECONDS = 5  # 程序结束后，最多再等这么久把管道里剩下的输出读完
 
 
@@ -84,11 +86,111 @@ def sleep(seconds: float) -> None:
         time.sleep(min(_POLL_SECONDS, remaining))
 
 
-def _kill_group(proc: subprocess.Popen) -> None:
-    """连同它启动的子进程一起终止。"""
-    try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError):
+if _IS_WINDOWS:
+    import ctypes
+    from ctypes import wintypes
+
+    _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS = 9
+    _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
+
+    class _JobBasicLimitInfo(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_int64),
+            ("PerJobUserTimeLimit", ctypes.c_int64),
+            ("LimitFlags", wintypes.DWORD),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", wintypes.DWORD),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", wintypes.DWORD),
+            ("SchedulingClass", wintypes.DWORD),
+        ]
+
+    class _IoCounters(ctypes.Structure):
+        _fields_ = [
+            ("ReadOperationCount", ctypes.c_uint64),
+            ("WriteOperationCount", ctypes.c_uint64),
+            ("OtherOperationCount", ctypes.c_uint64),
+            ("ReadTransferCount", ctypes.c_uint64),
+            ("WriteTransferCount", ctypes.c_uint64),
+            ("OtherTransferCount", ctypes.c_uint64),
+        ]
+
+    class _JobExtendedLimitInfo(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", _JobBasicLimitInfo),
+            ("IoInfo", _IoCounters),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _kernel32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+    _kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+    _kernel32.SetInformationJobObject.argtypes = [
+        wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD
+    ]
+    _kernel32.SetInformationJobObject.restype = wintypes.BOOL
+    _kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    _kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+    _kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    _kernel32.TerminateJobObject.restype = wintypes.BOOL
+    _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    _kernel32.CloseHandle.restype = wintypes.BOOL
+
+    _jobs: dict[subprocess.Popen, int] = {}
+
+    def _attach_group(proc: subprocess.Popen) -> None:
+        """Windows：把子进程挂进Job Object，它派生的孙进程会自动归入同一组，便于整树终止。"""
+        handle = getattr(proc, "_handle", None)
+        if not handle:
+            return
+        job = _kernel32.CreateJobObjectW(None, None)
+        if not job:
+            return
+        info = _JobExtendedLimitInfo()
+        info.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        ok = _kernel32.SetInformationJobObject(
+            job,
+            _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+            ctypes.byref(info),
+            ctypes.sizeof(info),
+        )
+        if not ok or not _kernel32.AssignProcessToJobObject(job, int(handle)):
+            _kernel32.CloseHandle(job)
+            return
+        _jobs[proc] = int(job)
+
+    def _kill_group(proc: subprocess.Popen) -> None:
+        """连同它启动的子进程一起终止。可在信号处理函数或读线程里重复调用。"""
+        job = _jobs.get(proc)
+        if job:
+            _kernel32.TerminateJobObject(job, 1)
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+    def _release_group(proc: subprocess.Popen) -> None:
+        job = _jobs.pop(proc, None)
+        if job:
+            _kernel32.CloseHandle(job)
+
+else:
+
+    def _attach_group(proc: subprocess.Popen) -> None:
+        pass
+
+    def _kill_group(proc: subprocess.Popen) -> None:
+        """连同它启动的子进程一起终止。"""
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+    def _release_group(proc: subprocess.Popen) -> None:
         pass
 
 
@@ -104,7 +206,8 @@ def run(
     也不等它输出换行。用来在外部工具「只打警告、继续往下请求」时及时停手。
     超时或被终止时，已经收到的输出照样返回。
     """
-    require(args[0])
+    exe = require(args[0])
+    cmd = [exe, *args[1:]] if _IS_WINDOWS else args
     out: list[bytes] = []
     err: list[bytes] = []
     hit: list[str] = []
@@ -137,9 +240,15 @@ def run(
     try:
         check_stop()
         # 单独一个进程组：终止时能把它启动的子进程一并带走
-        proc = subprocess.Popen(
-            args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=cwd, start_new_session=True
+        popen_kwargs = (
+            {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+            if _IS_WINDOWS
+            else {"start_new_session": True}
         )
+        proc = subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=cwd, **popen_kwargs
+        )
+        _attach_group(proc)
         with _live_lock:
             _live.add(proc)
         if _stop:  # 停止请求正好在启动和登记之间到达：现在补上
@@ -152,7 +261,23 @@ def run(
         for t in threads:
             t.start()
         try:
-            proc.wait(timeout=timeout)
+            if _IS_WINDOWS:
+                # Windows上WaitForSingleObject不会被SIGBREAK唤醒，分段等待以便及时执行信号处理函数
+                deadline = time.monotonic() + timeout
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        timed_out = True
+                        break
+                    try:
+                        proc.wait(timeout=min(_POLL_SECONDS, remaining))
+                        break
+                    except subprocess.TimeoutExpired:
+                        if _stop:
+                            _kill_group(proc)
+                            break
+            else:
+                proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
             timed_out = True
     except BaseException:
@@ -161,6 +286,14 @@ def run(
             proc.wait()
             with _live_lock:
                 _live.discard(proc)
+            for t in threads:
+                t.join(timeout=_DRAIN_SECONDS)
+            _release_group(proc)
+            for pipe in (proc.stdout, proc.stderr):
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
         raise
     # 主程序已结束或超时：把整个进程组清掉，管道才会关闭，读线程才能读到结尾
     _kill_group(proc)
@@ -169,13 +302,18 @@ def run(
         _live.discard(proc)
     for t in threads:
         t.join(timeout=_DRAIN_SECONDS)
+    _release_group(proc)
     for pipe in (proc.stdout, proc.stderr):
         try:
             pipe.close()
         except OSError:
             pass
     check_stop()  # 是被停止请求终止的：不把它当成这个程序自己的失败
+    stdout = b"".join(out).decode("utf-8", errors="replace")
     stderr = b"".join(err).decode("utf-8", errors="replace")
+    if _IS_WINDOWS:
+        stdout = stdout.replace("\r\n", "\n")
+        stderr = stderr.replace("\r\n", "\n")
     if timed_out:
         stderr += f"\n超过{timeout:.0f}秒没有结束"
     if timed_out:
@@ -186,7 +324,7 @@ def run(
         code = proc.returncode
     return Result(
         returncode=code,
-        stdout=b"".join(out).decode("utf-8", errors="replace"),
+        stdout=stdout,
         stderr=stderr,
         aborted_on=hit[0] if hit else "",
         timed_out=timed_out,

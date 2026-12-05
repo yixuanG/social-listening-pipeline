@@ -311,7 +311,7 @@ def test_bad_key_and_unreachable_endpoint_stop_everything(api):
     a = api({"main": [("401",)]})
     with pytest.raises(llm.Unavailable, match="api_key"):
         judge_for(a)[0].judge(MSG)
-    cfg = LLM(base_url="http://127.0.0.1:9/v1", model="m", request_interval=0, timeout_seconds=2)
+    cfg = LLM(base_url="http://127.0.0.1:9/v1", model="m", request_interval=0, timeout_seconds=5)
     with pytest.raises(llm.Unavailable, match="连不上"):
         llm.Judge(cfg).judge(MSG)
 

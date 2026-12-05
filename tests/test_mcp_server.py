@@ -176,7 +176,7 @@ def test_does_not_write_to_the_library(library, conn):
 
 def test_missing_or_old_library_is_explained(tmp_path):
     config = tmp_path / "config.toml"
-    config.write_text(f'data_dir = "{tmp_path / "data"}"\n', encoding="utf-8")
+    config.write_text(f'data_dir = "{(tmp_path / "data").as_posix()}"\n', encoding="utf-8")
     server = Server(config)
     assert "cpipe init" in error_text(server, "library_overview", {})
     assert not (tmp_path / "data" / "pipeline.db").exists()  # 不替用户建库
@@ -373,7 +373,7 @@ def test_newer_library_and_broken_config(tmp_path):
     newer.execute("PRAGMA user_version=99")
     newer.close()
     config = tmp_path / "config.toml"
-    config.write_text(f'data_dir = "{tmp_path / "data"}"\n', encoding="utf-8")
+    config.write_text(f'data_dir = "{(tmp_path / "data").as_posix()}"\n', encoding="utf-8")
     assert "更新代码" in error_text(Server(config), "library_overview", {})
     config.write_text("data_dir = [", encoding="utf-8")
     assert "配置有问题" in error_text(Server(config), "library_overview", {})

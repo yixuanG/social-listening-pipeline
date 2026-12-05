@@ -5,7 +5,9 @@ from __future__ import annotations
 import hashlib
 import http.cookiejar
 import json
+import os
 import shutil
+import sys
 import tempfile
 import threading
 import time
@@ -21,8 +23,13 @@ from ...throttle import Throttle
 
 # 所有请求（包括交给yt-dlp的）都用同一个浏览器标识，和导出登录信息的那个浏览器对得上。
 # 同一份登录信息几分钟内换好几种浏览器、好几个版本，容易被风控打高分。
+_UA_OS = (
+    "Windows NT 10.0; Win64; x64"
+    if sys.platform == "win32"
+    else "Macintosh; Intel Mac OS X 10_15_7"
+)
 USER_AGENT = (
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+    f"Mozilla/5.0 ({_UA_OS}) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"
 )
 HOME = "https://www.bilibili.com"
@@ -140,7 +147,8 @@ class Client:
         self._jar: http.cookiejar.MozillaCookieJar | None = None
         self._wbi: tuple[str, float] | None = None  # (拼好的密钥, 取到的时刻)
         tmp_root.mkdir(parents=True, exist_ok=True)
-        tmp_root.chmod(0o700)
+        if os.name != "nt":
+            tmp_root.chmod(0o700)
         # 上次如果被强行杀掉，可能留下cookie副本，启动时清掉
         for leftover in tmp_root.glob("cpipe-cookies-*"):
             shutil.rmtree(leftover, ignore_errors=True)
@@ -168,7 +176,8 @@ class Client:
             if self.cookies_file:
                 copy = Path(tmp) / "cookies.txt"
                 shutil.copyfile(self.cookies_file, copy)
-                copy.chmod(0o600)
+                if os.name != "nt":
+                    copy.chmod(0o600)
                 args += ["--cookies", str(copy)]
             # 报错输出里一出现风控特征就立刻终止yt-dlp，不等它继续往下请求
             result = runner.run(args + extra, timeout=timeout, abort_markers=RISK_MARKERS)

@@ -16,6 +16,7 @@ import signal
 import socket
 import struct
 import subprocess
+import sys
 import time
 import urllib.request
 from pathlib import Path
@@ -25,13 +26,72 @@ from urllib.parse import urlparse
 from . import runner
 from .errors import ToolMissing
 
-CANDIDATES = (
-    "/Applications/ego lite.app/Contents/MacOS/ego lite",
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-    "/Applications/Chromium.app/Contents/MacOS/Chromium",
-    "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+_IS_WINDOWS = sys.platform == "win32"
+
+
+def _windows_candidates() -> tuple[str, ...]:
+    import winreg
+
+    roots = [
+        p
+        for p in (
+            os.environ.get("LOCALAPPDATA"),
+            os.environ.get("PROGRAMFILES"),
+            os.environ.get("PROGRAMFILES(X86)"),
+        )
+        if p
+    ]
+    found: list[str] = []
+
+    def add(path: str) -> None:
+        cleaned = path.strip().strip('"')
+        if cleaned and cleaned not in found:
+            found.append(cleaned)
+
+    def add_app_paths(exe: str) -> None:
+        subkey = rf"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{exe}"
+        for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+            try:
+                with winreg.OpenKey(hive, subkey) as key:
+                    value, _ = winreg.QueryValueEx(key, None)
+            except OSError:
+                continue
+            if isinstance(value, str):
+                add(value)
+
+    # 按顺序找：ego lite、Chrome、Chromium、Edge；同一浏览器先查常见目录，再查注册表兜底
+    specs = (
+        (r"ego lite\ego lite.exe", ""),
+        (r"Google\Chrome\Application\chrome.exe", "chrome.exe"),
+        (r"Chromium\Application\chrome.exe", ""),
+        (r"Microsoft\Edge\Application\msedge.exe", "msedge.exe"),
+    )
+    for rel, reg_exe in specs:
+        for root in roots:
+            add(str(Path(root) / rel))
+        if reg_exe:
+            add_app_paths(reg_exe)
+    return tuple(found)
+
+
+CANDIDATES: tuple[str, ...] = (
+    _windows_candidates()
+    if _IS_WINDOWS
+    else (
+        "/Applications/ego lite.app/Contents/MacOS/ego lite",
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+    )
 )
-ON_PATH = ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "chrome")
+ON_PATH = (
+    "google-chrome",
+    "google-chrome-stable",
+    "chromium",
+    "chromium-browser",
+    "chrome",
+    "msedge",
+)
 POLL = 0.2
 STOP_PATIENCE = (10, 5)  # 请它退出后等几秒；不退就强制结束，再等几秒
 
@@ -365,19 +425,43 @@ class Page:
 
 def _stop(proc: subprocess.Popen, ws: WebSocket | None = None) -> None:
     """关掉浏览器，连同它启动的子进程，确认它真的退出了（不然资料目录会一直被占着）。"""
-    if ws is not None:
-        ws.close()
-    for sig, patience in zip((signal.SIGTERM, signal.SIGKILL), STOP_PATIENCE, strict=True):
-        if proc.poll() is not None:
+    try:
+        if ws is not None:
+            try:
+                # 先请浏览器通过调试接口优雅退出，让登录状态干净落盘
+                ws.send(json.dumps({"id": 0, "method": "Browser.close"}))
+            except BrowserError:
+                pass
+            ws.close()
+        if _IS_WINDOWS:
+            if proc.poll() is None and ws is not None:
+                try:
+                    proc.wait(timeout=STOP_PATIENCE[0])
+                except subprocess.TimeoutExpired:
+                    pass
+            if proc.poll() is None:
+                runner._kill_group(proc)
+                try:
+                    proc.wait(timeout=STOP_PATIENCE[1])
+                except subprocess.TimeoutExpired:
+                    pass
+            else:
+                # 主进程虽已退出，仍清一次Job Object，防止渲染/辅助子进程残留占用资料目录
+                runner._kill_group(proc)
             return
-        try:
-            os.killpg(proc.pid, sig)
-        except (ProcessLookupError, PermissionError):
-            pass
-        try:
-            proc.wait(timeout=patience)
-        except subprocess.TimeoutExpired:
-            continue
+        for sig, patience in zip((signal.SIGTERM, signal.SIGKILL), STOP_PATIENCE, strict=True):
+            if proc.poll() is not None:
+                return
+            try:
+                os.killpg(proc.pid, sig)
+            except (ProcessLookupError, PermissionError):
+                pass
+            try:
+                proc.wait(timeout=patience)
+            except subprocess.TimeoutExpired:
+                continue
+    finally:
+        runner._release_group(proc)
 
 
 class Browser:
@@ -418,16 +502,23 @@ def launch(
     正被程序控制（navigator.webdriver为true），指定端口就看不出。
     """
     profile_dir.mkdir(parents=True, exist_ok=True)
-    profile_dir.chmod(0o700)  # 里面有登录状态
+    if not _IS_WINDOWS:
+        profile_dir.chmod(0o700)  # 里面有登录状态
     port = _free_port()
     args = [binary, f"--user-data-dir={profile_dir}", f"--remote-debugging-port={port}",
             "--no-first-run", "--no-default-browser-check"]
     if headless:
         args.append("--headless=new")
+    popen_kwargs = (
+        {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+        if _IS_WINDOWS
+        else {"start_new_session": True}
+    )
     proc = subprocess.Popen(  # noqa: S603
         [*args, "about:blank"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        start_new_session=True,
+        **popen_kwargs,
     )
+    runner._attach_group(proc)
     ws: WebSocket | None = None
     try:
         deadline = time.monotonic() + timeout

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -10,8 +11,13 @@ from pathlib import Path
 from . import runner
 from .throttle import Throttle
 
+_UA_OS = (
+    "Windows NT 10.0; Win64; x64"
+    if sys.platform == "win32"
+    else "Macintosh; Intel Mac OS X 10_15_7"
+)
 USER_AGENT = (
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+    f"Mozilla/5.0 ({_UA_OS}) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
 MAX_SECONDS = 900

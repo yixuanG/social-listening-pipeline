@@ -92,3 +92,9 @@ def test_newer_database_is_refused(tmp_path):
     c.execute("PRAGMA user_version=99")
     with pytest.raises(db.SchemaMismatch):
         db.init(c)
+
+
+def test_safe_name_avoids_windows_reserved_names():
+    assert export.safe_name("CON") == "_CON"
+    assert export.safe_name("nul.") == "_nul"
+    assert export.safe_name("考研数学.") == "考研数学"

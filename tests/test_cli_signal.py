@@ -9,49 +9,87 @@ import time
 import pytest
 
 
+def _pid_alive(pid: int) -> bool:
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return False
+        try:
+            code = wintypes.DWORD()
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return False
+            return code.value == 259  # STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+
+
 def test_sigterm_to_real_cli_stops_ytdlp(tmp_path):
     pidfile = tmp_path / "ytdlp.pid"
     bindir = tmp_path / "bin"
     bindir.mkdir()
-    fake = bindir / "yt-dlp"  # 冒充yt-dlp：记下自己的进程号，然后一直不结束
-    fake.write_text(
-        f"#!{sys.executable}\n"
+    body = (
         "import os, time\n"
-        f"open({str(pidfile)!r}, 'w').write(str(os.getpid()))\n"
+        f"open({str(pidfile)!r}, 'w', encoding='utf-8').write(str(os.getpid()))\n"
         "time.sleep(120)\n"
     )
-    fake.chmod(0o755)
+    if sys.platform == "win32":
+        script = bindir / "fake_ytdlp.py"
+        script.write_text(body, encoding="utf-8")
+        (bindir / "yt-dlp.cmd").write_text(
+            f'@"{sys.executable}" "{script}" %*\r\n', encoding="utf-8"
+        )
+    else:
+        fake = bindir / "yt-dlp"  # 冒充yt-dlp：记下自己的进程号，然后一直不结束
+        fake.write_text(f"#!{sys.executable}\n" + body, encoding="utf-8")
+        fake.chmod(0o755)
     cfg = tmp_path / "config.toml"
     cfg.write_text(
-        f'data_dir = "{tmp_path / "data"}"\n[limits]\ndelay_min_seconds = 0\n'
-        "delay_max_seconds = 0\n"
+        f'data_dir = "{(tmp_path / "data").as_posix()}"\n[limits]\ndelay_min_seconds = 0\n'
+        "delay_max_seconds = 0\n",
+        encoding="utf-8",
     )
     env = os.environ | {
         "SOCIAL_LISTENING_PIPELINE_CONFIG": str(cfg),
         "PATH": f"{bindir}{os.pathsep}{os.environ['PATH']}",
     }
+    popen_kw = (
+        {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+        if sys.platform == "win32"
+        else {}
+    )
     cli = subprocess.Popen(
         [sys.executable, "-m", "social_listening_pipeline.cli", "collect", "bilibili",
          "--video", "https://www.bilibili.com/video/BV13x41117TL"],
-        env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **popen_kw,
     )
     try:
         deadline = time.monotonic() + 20
         while time.monotonic() < deadline:
-            if pidfile.exists() and pidfile.read_text().strip():
+            if pidfile.exists() and pidfile.read_text(encoding="utf-8").strip():
                 break
             time.sleep(0.05)
-        child = int(pidfile.read_text())
-        cli.send_signal(signal.SIGTERM)
-        cli.send_signal(signal.SIGTERM)  # 连发两次也不能打断清理
+        child = int(pidfile.read_text(encoding="utf-8"))
+        stop_sig = signal.CTRL_BREAK_EVENT if sys.platform == "win32" else signal.SIGTERM
+        cli.send_signal(stop_sig)
+        cli.send_signal(stop_sig)  # 连发两次也不能打断清理
         assert cli.wait(timeout=15) == 130
         time.sleep(0.3)
-        try:
-            os.kill(child, 0)
-            alive = True
-        except ProcessLookupError:
-            alive = False
-        assert not alive
+        assert not _pid_alive(child)
     finally:
         if cli.poll() is None:
             cli.kill()
@@ -83,8 +121,7 @@ def test_stop_request_between_start_and_registration_still_kills_child(monkeypat
     assert time.monotonic() - begin < 10
     time.sleep(0.3)
     assert started
-    with pytest.raises(ProcessLookupError):
-        os.kill(started[0], 0)
+    assert not _pid_alive(started[0])
 
 
 def test_stop_request_from_another_thread_while_running(tmp_path):
@@ -144,7 +181,7 @@ def test_real_signal_during_interruptible_sleep_does_not_hang():
     try:
         for delay in (0.05, 0.15, 0.3):
             runner.reset_stop()
-            threading.Timer(delay, os.kill, (os.getpid(), signal.SIGINT)).start()
+            threading.Timer(delay, signal.raise_signal, (signal.SIGINT,)).start()
             begin = time.monotonic()
             with pytest.raises(KeyboardInterrupt):
                 runner.sleep(30)
@@ -158,8 +195,8 @@ def test_two_real_signals_in_a_row_do_not_hang():
 
     previous = cli.install_stop_handlers()
     try:
-        os.kill(os.getpid(), signal.SIGTERM)
-        os.kill(os.getpid(), signal.SIGINT)
+        signal.raise_signal(signal.SIGTERM)
+        signal.raise_signal(signal.SIGINT)
         time.sleep(0.05)
         assert runner.stop_requested()
     finally:
@@ -170,7 +207,7 @@ def test_stop_does_not_leak_into_the_next_collect_in_same_process(tmp_path, monk
     from social_listening_pipeline import cli, runner
 
     cfg = tmp_path / "config.toml"
-    cfg.write_text(f'data_dir = "{tmp_path / "data"}"\n')
+    cfg.write_text(f'data_dir = "{(tmp_path / "data").as_posix()}"\n', encoding="utf-8")
     monkeypatch.setenv("SOCIAL_LISTENING_PIPELINE_CONFIG", str(cfg))
     seen = []
     monkeypatch.setattr(
@@ -194,7 +231,7 @@ def test_handlers_are_restored_even_when_opening_the_database_fails(tmp_path, mo
     from social_listening_pipeline import cli
 
     cfg = tmp_path / "config.toml"
-    cfg.write_text(f'data_dir = "{tmp_path / "data"}"\n')
+    cfg.write_text(f'data_dir = "{(tmp_path / "data").as_posix()}"\n', encoding="utf-8")
     monkeypatch.setenv("SOCIAL_LISTENING_PIPELINE_CONFIG", str(cfg))
 
     def boom(cfg_):

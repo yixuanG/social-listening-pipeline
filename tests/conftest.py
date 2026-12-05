@@ -29,7 +29,7 @@ def clear_stop_request():
 def library(conn, tmp_path):
     data_dir = tmp_path / "data"
     config = tmp_path / "config.toml"
-    config.write_text(f'data_dir = "{data_dir}"\n', encoding="utf-8")
+    config.write_text(f'data_dir = "{data_dir.as_posix()}"\n', encoding="utf-8")
     db.upsert_creator(conn, Creator("bilibili", "u1", "贵州公考"))
     db.upsert_video(conn, Video(
         "bilibili", "BV1", "https://b/BV1", "一个视频讲清楚贵州省考", creator_id="u1",

@@ -1,4 +1,6 @@
 import json
+import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -226,7 +228,8 @@ def test_leftover_cookie_copies_are_removed_on_start(tmp_path):
     (stale / "cookies.txt").write_text("secret")
     Client(None, no_wait(), tmp_path / "tmp")
     assert not stale.exists()
-    assert (tmp_path / "tmp").stat().st_mode & 0o777 == 0o700
+    if os.name != "nt":
+        assert (tmp_path / "tmp").stat().st_mode & 0o777 == 0o700
 
 
 def test_redirect_waits_before_following(tmp_path):
@@ -705,7 +708,8 @@ def test_get_json_sends_browser_headers_and_keeps_server_cookies(tmp_path):
     finally:
         srv.shutdown()
     h = seen[0]
-    assert h["User-Agent"] == client_mod.USER_AGENT and "Mac OS X" in h["User-Agent"]
+    expected_os = "Windows NT" if sys.platform == "win32" else "Mac OS X"
+    assert h["User-Agent"] == client_mod.USER_AGENT and expected_os in h["User-Agent"]
     assert h["Referer"] == "https://www.bilibili.com/video/BV1aa411c7aa/"
     assert h["Origin"] == "https://www.bilibili.com" and h["Accept-Language"].startswith("zh-CN")
     assert h["Sec-Fetch-Mode"] == "cors" and "SESSDATA=abc" in h["Cookie"]
