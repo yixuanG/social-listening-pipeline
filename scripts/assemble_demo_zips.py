@@ -9,7 +9,6 @@ from __future__ import annotations
 import argparse
 import shutil
 import sqlite3
-import subprocess
 import tempfile
 import zipfile
 from pathlib import Path
@@ -199,17 +198,16 @@ def _zip_dir(src_root: Path, out_zip: Path) -> None:
     out_zip.parent.mkdir(parents=True, exist_ok=True)
     if out_zip.exists():
         out_zip.unlink()
-    # 用系统 zip 以保留文件结构并获得更好兼容性（Windows zip 内无软链接，Mac zip 内嵌 tar.gz）
-    subprocess.run(
-        ["zip", "-r", "-q", str(out_zip), src_root.name],
-        cwd=src_root.parent,
-        check=True,
-    )
+    # 用 Python zipfile 打包：严格设置 UTF-8 标志位、统一正斜杠，避免 macOS zip 产生 Windows 乱码
+    with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        for path in sorted(src_root.rglob("*")):
+            if path.is_file():
+                zf.write(path, path.relative_to(src_root.parent).as_posix())
 
 
 def build_windows_bundle(win_runtime_zip: Path, clean_db: Path, out_zip: Path) -> None:
     with tempfile.TemporaryDirectory(prefix="asm-win-") as td:
-        bundle_dir = Path(td) / "社媒选题助手-Demo-Windows版"
+        bundle_dir = Path(td) / "SocialTopicDemo-Windows"
         bundle_dir.mkdir(parents=True)
         with zipfile.ZipFile(win_runtime_zip) as zf:
             zf.extractall(bundle_dir)
@@ -219,7 +217,7 @@ def build_windows_bundle(win_runtime_zip: Path, clean_db: Path, out_zip: Path) -
         skill_dir.mkdir(parents=True, exist_ok=True)
         shutil.copy2(SKILL_SRC, skill_dir / "SKILL.md")
         (bundle_dir / "INSTALL.md").write_text(WINDOWS_INSTALL_MD, encoding="utf-8")
-        (bundle_dir / "使用说明.txt").write_text(WIN_README_TXT, encoding="utf-8")
+        (bundle_dir / "START-HERE.txt").write_text(WIN_README_TXT, encoding="utf-8")
         _zip_dir(bundle_dir, out_zip)
 
 
@@ -230,7 +228,7 @@ def build_mac_bundle(
     out_zip: Path,
 ) -> None:
     with tempfile.TemporaryDirectory(prefix="asm-mac-") as td:
-        bundle_dir = Path(td) / "社媒选题助手-Demo-Mac版"
+        bundle_dir = Path(td) / "SocialTopicDemo-Mac"
         bundle_dir.mkdir(parents=True)
         shutil.copy2(arm64_tgz, bundle_dir / "runtime-arm64.tar.gz")
         shutil.copy2(x86_64_tgz, bundle_dir / "runtime-x86_64.tar.gz")
@@ -240,7 +238,7 @@ def build_mac_bundle(
         skill_dir.mkdir(parents=True, exist_ok=True)
         shutil.copy2(SKILL_SRC, skill_dir / "SKILL.md")
         (bundle_dir / "INSTALL.md").write_text(MAC_INSTALL_MD, encoding="utf-8")
-        (bundle_dir / "使用说明.txt").write_text(MAC_README_TXT, encoding="utf-8")
+        (bundle_dir / "START-HERE.txt").write_text(MAC_README_TXT, encoding="utf-8")
         _zip_dir(bundle_dir, out_zip)
 
 
