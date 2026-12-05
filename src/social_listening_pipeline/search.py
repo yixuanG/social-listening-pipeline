@@ -136,9 +136,16 @@ def search(
         {"query": query, "platform": platform},
     )
     results: list[SearchResult] = []
+    title_text: str | None = None
     for plat, vid, title, url, field, text in rows:
         if not results or (plat, vid) != (results[-1].platform, results[-1].video_id):
             results.append(SearchResult(plat, vid, title, url, []))
+            title_text = None
+        if field == "title":
+            title_text = text
+        elif field == "caption" and text == title_text:
+            # 抖音等没有单独标题的平台，title和caption归一化后完全相同，跳过重复摘录
+            continue
         results[-1].hits.append(_hit(plat, field, text, query))
 
     # 有任一标题、逐字稿或文案正文命中的视频排前。同类保留SQL的原有顺序。

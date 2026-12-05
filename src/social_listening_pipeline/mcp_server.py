@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import json
 import re
+import shlex
 import sqlite3
 import sys
 import tomllib
@@ -540,8 +541,11 @@ def tool_find_in_video(conn: sqlite3.Connection, args: dict) -> dict:
             found.append(item)
         budget -= len(hits)
 
-    scan("title", row["title"])
-    scan("caption", _caption(row))
+    title = row["title"]
+    caption = _caption(row)
+    scan("title", title)
+    if normalize_text(caption) != normalize_text(title):
+        scan("caption", caption)
     t = conn.execute(
         "SELECT text FROM transcripts WHERE platform=? AND video_id=?", (platform, video_id)
     ).fetchone()
@@ -559,6 +563,7 @@ def tool_find_in_video(conn: sqlite3.Connection, args: dict) -> dict:
         "video_id": video_id,
         "title": _short(row["title"]),
         "url": row["url"],
+        "creator": row["creator_name"],
         "published": _date(row["published_at"]),
         "query": raw_query,
         "has_transcript": t is not None,
@@ -899,7 +904,15 @@ def tool_open_workbench(conn: sqlite3.Connection, args: dict) -> dict:
     return {"query": query, "platform": platform, "search": search_result, "focus": focus}
 
 
-def _workbench_summary(value: dict) -> str:
+def _ui_command(config_path: Path | None) -> str:
+    effective = (config_path or config_mod.config_path()).expanduser().resolve()
+    default = config_mod.DEFAULT_CONFIG_PATH.expanduser().resolve()
+    if effective == default:
+        return "cpipe ui"
+    return f"cpipe ui --config {shlex.quote(str(effective))}"
+
+
+def _workbench_summary(value: dict, config_path: Path | None = None) -> str:
     """给助手看的简短文字：首屏结果已经在面板里，不必把整份结果塞进对话。"""
     found = value.get("search")
     head = "已打开检索面板。"
@@ -908,7 +921,8 @@ def _workbench_summary(value: dict) -> str:
     if found:
         head += (f"「{found['query']}」命中{found['matched_videos']}条视频，"
                  f"其中{found['evidence_videos']}条是正文证据。")
-    return head + "如果看不到面板，可以在命令行运行 cpipe ui，用浏览器打开同一个界面。"
+    cmd = _ui_command(config_path)
+    return head + f"如果看不到面板，可以在命令行运行 {cmd}，用浏览器打开同一个界面。"
 
 
 _ALLOWED_ARGS = {t["name"]: set(t["inputSchema"]["properties"]) for t in TOOLS}
@@ -959,7 +973,9 @@ class Server:
             return _tool_result(error=f"读库出错：{e}")
         result = _tool_result(value)
         if name == "open_workbench":
-            result["content"] = [{"type": "text", "text": _workbench_summary(value)}]
+            result["content"] = [
+                {"type": "text", "text": _workbench_summary(value, self.library.config_path)}
+            ]
             result["_meta"] = UI_TOOL_META
         return result
 
