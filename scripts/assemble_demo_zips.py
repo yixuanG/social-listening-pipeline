@@ -52,7 +52,7 @@ Remove-Item -Recurse -Force $tmp
 
 ## 第 2 步：运行内置一键插件注册与自检
 
-只运行下面这一条命令，它会自动把「社媒选题助手」注册为 WorkBuddy 本地插件（出现在「我的 → 插件 → 我创建的」与对话框「＋ → 插件」菜单，内置 59 条视频只读查库兜底）、安全合并 `~/.workbuddy/mcp.json` 与 `settings.json`（保留原有配置并自动备份），并真实拉起一次 MCP 与查库命令完成自检：
+只运行下面这一条命令，它会自动把「社媒选题助手」注册为 WorkBuddy 本地插件（出现在「我的 → 插件 → 我创建的」与对话框「＋ → 插件」菜单，内置 {video_count} 条视频只读查库兜底）、安全合并 `~/.workbuddy/mcp.json` 与 `settings.json`（保留原有配置并自动备份），并真实拉起一次 MCP 与查库命令完成自检：
 
 ```powershell
 $dst = Join-Path $env:LOCALAPPDATA "SocialTopicDemo"
@@ -64,7 +64,7 @@ $dst = Join-Path $env:LOCALAPPDATA "SocialTopicDemo"
 ## 第 3 步：告知用户完成与下一步
 
 确认自检通过后，用简短、通俗的中文告诉用户（不要提命令行细节）：
-1. 「社媒选题助手」演示版插件已部署完成并自检通过（内置 59 条同行视频资料库，只读演示，无需额外环境）；
+1. 「社媒选题助手」演示版插件已部署完成并自检通过（内置 {video_count} 条同行视频资料库，只读演示，无需额外环境）；
 2. **请现在完全退出 WorkBuddy（注意检查电脑右下角系统托盘，右键 WorkBuddy 图标点「退出」），再重新打开 WorkBuddy**；
 3. 重新打开后**新建一个对话**，点击输入框左下角「＋ → 插件」选中 **「社媒选题助手」**（或直接发送「帮我想想最近做什么内容」）即可开始体验！
 """
@@ -96,10 +96,10 @@ fi
 ARCH="$(uname -m)"
 if [ "$ARCH" = "arm64" ]; then
   RUNTIME_TGZ="$SRC/runtime-arm64.tar.gz"
-elif [ "$ARCH" = "x86_64" ]; then
+elif [ "$ARCH" = "x86_64" ] && [ -f "$SRC/runtime-x86_64.tar.gz" ]; then
   RUNTIME_TGZ="$SRC/runtime-x86_64.tar.gz"
 else
-  echo "不支持的 Mac 架构: $ARCH" >&2
+  echo "当前演示包仅支持 Apple Silicon (M 系列) Mac，检测到架构: $ARCH" >&2
   exit 1
 fi
 
@@ -115,7 +115,7 @@ xattr -dr com.apple.quarantine "$DST" 2>/dev/null || true
 
 ## 第 2 步：运行内置一键插件注册与自检
 
-只运行下面这一条命令，它会自动把「社媒选题助手」注册为 WorkBuddy 本地插件（出现在「我的 → 插件 → 我创建的」与对话框「＋ → 插件」菜单，内置 59 条视频只读查库兜底）、安全合并 `~/.workbuddy/mcp.json` 与 `settings.json`（保留原有配置并自动备份），并真实拉起一次 MCP 与查库命令完成自检：
+只运行下面这一条命令，它会自动把「社媒选题助手」注册为 WorkBuddy 本地插件（出现在「我的 → 插件 → 我创建的」与对话框「＋ → 插件」菜单，内置 {video_count} 条视频只读查库兜底）、安全合并 `~/.workbuddy/mcp.json` 与 `settings.json`（保留原有配置并自动备份），并真实拉起一次 MCP 与查库命令完成自检：
 
 ```bash
 DST="$HOME/Library/Application Support/SocialTopicDemo"
@@ -127,7 +127,7 @@ DST="$HOME/Library/Application Support/SocialTopicDemo"
 ## 第 3 步：告知用户完成与下一步
 
 确认自检通过后，用简短、通俗的中文告诉用户（不要提命令行细节）：
-1. 「社媒选题助手」演示版插件已部署完成并自检通过（内置 59 条同行视频资料库，只读演示，无需额外环境）；
+1. 「社媒选题助手」演示版插件已部署完成并自检通过（内置 {video_count} 条同行视频资料库，只读演示，无需额外环境）；
 2. **请现在按 `⌘Q` 完全退出 WorkBuddy，再重新打开 WorkBuddy**；
 3. 重新打开后**新建一个对话**，点击输入框左下角「＋ → 插件」选中 **「社媒选题助手」**（或直接发送「帮我想想最近做什么内容」）即可开始体验！
 """
@@ -141,7 +141,7 @@ WIN_README_TXT = """社媒选题助手（演示版·Windows）3步上手：
 3. 看到提示「部署完成」后，完全退出 WorkBuddy（右下角托盘右键退出）再重新打开，新建一个对话，点左下角「＋ → 插件」选择「社媒选题助手」，发一句：
    帮我想想最近做什么内容
 
-提示：本演示包内置 59 条已采集整理好的公开视频资料库，仅限内部试用，请勿外传。
+提示：本演示包内置 {video_count} 条已采集整理好的公开视频资料库（{platform_summary}），仅限内部试用，请勿外传。
 """
 
 MAC_README_TXT = """社媒选题助手（演示版·Mac）3步上手：
@@ -153,7 +153,7 @@ MAC_README_TXT = """社媒选题助手（演示版·Mac）3步上手：
 3. 看到提示「部署完成」后，按 ⌘Q 完全退出 WorkBuddy 再重新打开，新建一个对话，点左下角「＋ → 插件」选择「社媒选题助手」，发一句：
    帮我想想最近做什么内容
 
-提示：本演示包内置 59 条已采集整理好的公开视频资料库，仅限内部试用，请勿外传。
+提示：本演示包内置 {video_count} 条已采集整理好的公开视频资料库（{platform_summary}），仅限内部试用，请勿外传。
 """
 
 
@@ -185,10 +185,17 @@ def sanitize_demo_db(src_db_or_zip: Path, dst_db: Path) -> dict[str, int]:
                 ).fetchone()[0]
                 if leaked:
                     raise RuntimeError(f"数据库仍有本机路径残留：{tbl}.{c} ({leaked}行)")
+        by_platform = {
+            p: cnt
+            for p, cnt in conn.execute(
+                "SELECT platform, COUNT(*) FROM videos GROUP BY platform ORDER BY platform"
+            ).fetchall()
+        }
         return {
             "videos": conn.execute("SELECT COUNT(*) FROM videos").fetchone()[0],
             "comments": conn.execute("SELECT COUNT(*) FROM comments").fetchone()[0],
             "transcripts": conn.execute("SELECT COUNT(*) FROM transcripts").fetchone()[0],
+            "by_platform": by_platform,
         }
     finally:
         conn.close()
@@ -205,7 +212,20 @@ def _zip_dir(src_root: Path, out_zip: Path) -> None:
                 zf.write(path, path.relative_to(src_root.parent).as_posix())
 
 
-def build_windows_bundle(win_runtime_zip: Path, clean_db: Path, out_zip: Path) -> None:
+def _format_platform_summary(by_platform: dict[str, int]) -> str:
+    labels = {"bilibili": "B站", "douyin": "抖音", "xiaohongshu": "小红书", "channels": "视频号"}
+    parts = [f"{labels.get(p, p)} {n} 条" for p, n in by_platform.items() if n]
+    return "、".join(parts) if parts else "多平台"
+
+
+def build_windows_bundle(
+    win_runtime_zip: Path,
+    clean_db: Path,
+    out_zip: Path,
+    stats: dict[str, object],
+) -> None:
+    video_count = stats["videos"]
+    platform_summary = _format_platform_summary(stats["by_platform"])  # type: ignore[arg-type]
     with tempfile.TemporaryDirectory(prefix="asm-win-") as td:
         bundle_dir = Path(td) / "SocialTopicDemo-Windows"
         bundle_dir.mkdir(parents=True)
@@ -216,29 +236,47 @@ def build_windows_bundle(win_runtime_zip: Path, clean_db: Path, out_zip: Path) -
         skill_dir = bundle_dir / "skill" / "social-topic-assistant"
         skill_dir.mkdir(parents=True, exist_ok=True)
         shutil.copy2(SKILL_SRC, skill_dir / "SKILL.md")
-        (bundle_dir / "INSTALL.md").write_text(WINDOWS_INSTALL_MD, encoding="utf-8")
-        (bundle_dir / "START-HERE.txt").write_text(WIN_README_TXT, encoding="utf-8")
+        (bundle_dir / "INSTALL.md").write_text(
+            WINDOWS_INSTALL_MD.replace("{video_count}", str(video_count)), encoding="utf-8"
+        )
+        (bundle_dir / "START-HERE.txt").write_text(
+            WIN_README_TXT.replace("{video_count}", str(video_count)).replace(
+                "{platform_summary}", platform_summary
+            ),
+            encoding="utf-8",
+        )
         _zip_dir(bundle_dir, out_zip)
 
 
 def build_mac_bundle(
     arm64_tgz: Path,
-    x86_64_tgz: Path,
+    x86_64_tgz: Path | None,
     clean_db: Path,
     out_zip: Path,
+    stats: dict[str, object],
 ) -> None:
+    video_count = stats["videos"]
+    platform_summary = _format_platform_summary(stats["by_platform"])  # type: ignore[arg-type]
     with tempfile.TemporaryDirectory(prefix="asm-mac-") as td:
         bundle_dir = Path(td) / "SocialTopicDemo-Mac"
         bundle_dir.mkdir(parents=True)
         shutil.copy2(arm64_tgz, bundle_dir / "runtime-arm64.tar.gz")
-        shutil.copy2(x86_64_tgz, bundle_dir / "runtime-x86_64.tar.gz")
+        if x86_64_tgz is not None:
+            shutil.copy2(x86_64_tgz, bundle_dir / "runtime-x86_64.tar.gz")
         (bundle_dir / "data").mkdir(parents=True, exist_ok=True)
         shutil.copy2(clean_db, bundle_dir / "data" / "pipeline.db")
         skill_dir = bundle_dir / "skill" / "social-topic-assistant"
         skill_dir.mkdir(parents=True, exist_ok=True)
         shutil.copy2(SKILL_SRC, skill_dir / "SKILL.md")
-        (bundle_dir / "INSTALL.md").write_text(MAC_INSTALL_MD, encoding="utf-8")
-        (bundle_dir / "START-HERE.txt").write_text(MAC_README_TXT, encoding="utf-8")
+        (bundle_dir / "INSTALL.md").write_text(
+            MAC_INSTALL_MD.replace("{video_count}", str(video_count)), encoding="utf-8"
+        )
+        (bundle_dir / "START-HERE.txt").write_text(
+            MAC_README_TXT.replace("{video_count}", str(video_count)).replace(
+                "{platform_summary}", platform_summary
+            ),
+            encoding="utf-8",
+        )
         _zip_dir(bundle_dir, out_zip)
 
 
@@ -247,7 +285,11 @@ def main() -> int:
     parser.add_argument("--db-source", required=True, help="演示库 pipeline.db 或含它的 zip")
     parser.add_argument("--win-runtime", required=True, help="runtime-win-x64.zip 路径")
     parser.add_argument("--mac-arm64-runtime", required=True, help="runtime-macos-arm64.tar.gz 路径")
-    parser.add_argument("--mac-x86-runtime", required=True, help="runtime-macos-x86_64.tar.gz 路径")
+    parser.add_argument(
+        "--mac-x86-runtime",
+        default=None,
+        help="可选：runtime-macos-x86_64.tar.gz 路径；省略时仅打包 Apple Silicon (M 系列)",
+    )
     parser.add_argument("--out-dir", required=True, help="最终 zip 输出目录（仓库外）")
     args = parser.parse_args()
 
@@ -262,13 +304,18 @@ def main() -> int:
         print("Sanitized DB:", stats, flush=True)
 
         win_out = out_dir / "社媒选题助手-Demo-Windows版.zip"
-        mac_out = out_dir / "社媒选题助手-Demo-Mac版.zip"
-        build_windows_bundle(Path(args.win_runtime).resolve(), clean_db, win_out)
+        mac_out = out_dir / (
+            "社媒选题助手-Demo-Mac版.zip"
+            if args.mac_x86_runtime
+            else "社媒选题助手-Demo-Mac-AppleSilicon版.zip"
+        )
+        build_windows_bundle(Path(args.win_runtime).resolve(), clean_db, win_out, stats)
         build_mac_bundle(
             Path(args.mac_arm64_runtime).resolve(),
-            Path(args.mac_x86_runtime).resolve(),
+            Path(args.mac_x86_runtime).resolve() if args.mac_x86_runtime else None,
             clean_db,
             mac_out,
+            stats,
         )
         print(f"Windows bundle: {win_out} ({win_out.stat().st_size / 1024 / 1024:.2f} MB)")
         print(f"Mac bundle:     {mac_out} ({mac_out.stat().st_size / 1024 / 1024:.2f} MB)")

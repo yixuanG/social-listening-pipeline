@@ -16,7 +16,7 @@ from typing import Any
 from . import mcp_server, ui_server
 
 PLUGIN_NAME = "social-topic-assistant"
-PLUGIN_VERSION = "1.1.0"
+PLUGIN_VERSION = "1.2.0"
 MARKETPLACE_NAME = "workbuddy-plugins-local"
 PLUGIN_KEY = f"{PLUGIN_NAME}@{MARKETPLACE_NAME}"
 
@@ -59,7 +59,7 @@ PLUGIN_MANIFEST: dict[str, Any] = {
 
 PLUGIN_README = (
     "# 社媒选题助手（演示版）\n\n"
-    "本地插件，内置 59 条同行视频资料库只读查询能力与 `social-topic-assistant` 技能。\n"
+    "本地插件，内置同行视频资料库只读查询能力与 `social-topic-assistant` 技能。\n"
 )
 
 
