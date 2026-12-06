@@ -204,9 +204,11 @@ def check_api(responses: list[dict[str, Any]], logged_in: bool = True,
     页面换查询条件时会把还没回来的上一个请求取消掉，改发一个新的。要两样证据都在才算：
     页面取消了它（canceled），而且页面已经又往同一个接口发了更新的请求（superseded）。
     光有「取消」不够：页面自己等超时、收到出错的响应后中止下载，浏览器报的也是取消。
-    风控、登录信号和HTTP报错都先认，轮不到这条豁免。
+    风控、登录信号和HTTP报错都先认，轮不到这条豁免。同批中有风控或登录信号时，
+    即使先遇到了一般失败，也要按风控或登录失效停下整批。
     """
     usable = []
+    failure = None
     for r in responses:
         status, body = r.get("status"), r.get("json")
         code = body.get("code") if isinstance(body, dict) else None
@@ -222,16 +224,19 @@ def check_api(responses: list[dict[str, Any]], logged_in: bool = True,
         if status == 401 or code in LOGIN_CODES or code in NEED_LOGIN_CODES:
             raise LoginRequired(f"小红书登录已过期。{HOW_TO_LOGIN}")
         if isinstance(status, int) and status >= 400:  # 先于「取消」：收到报错后才中止的也是报错
-            raise CollectError(f"小红书接口请求失败（状态{status}）")
-        if skip_replaced and r.get("canceled") and r.get("superseded"):
+            failure = failure or f"小红书接口请求失败（状态{status}）"
+        elif skip_replaced and r.get("canceled") and r.get("superseded"):
             continue
-        if not isinstance(status, int) or status == 0:
-            raise CollectError(f"小红书接口请求失败（状态{status}）")
-        if not isinstance(body, dict):
-            raise CollectError("小红书接口的回应读不出来")
-        if body.get("success") is False or code not in (None, 0):
-            raise CollectError(f"小红书接口报错：代码{code} {str(body.get('msg') or '')[:60]}")
-        usable.append(r)
+        elif not isinstance(status, int) or status == 0:
+            failure = failure or f"小红书接口请求失败（状态{status}）"
+        elif not isinstance(body, dict):
+            failure = failure or "小红书接口的回应读不出来"
+        elif body.get("success") is False or code not in (None, 0):
+            failure = failure or f"小红书接口报错：代码{code} {msg[:60]}"
+        else:
+            usable.append(r)
+    if failure:
+        raise CollectError(failure)
     return usable
 
 
@@ -337,23 +342,14 @@ class XiaohongshuCollector:
                     reply_wait: float = 0.0, skip_replaced: bool = False) -> None:
         """一边往下滚一边收页面发出的接口响应，直到平台说没有更多了，或已经够了。
 
-        must_finish：平台明确说过还有更多、却连着几次滚不出新的时，算不算失败。
-        拉博主全部笔记时算（不能把半份列表当全部）；评论不算（没登录时本来就滚不出更多）。
-        平台从没说过「还有更多」时（比如笔记很少、第一屏就全了），滚不出新的就是到底了；
+        must_finish：没得到「到底了」的确认，也没凑够数量时，滚不出新的算不算失败。
+        搜索一律算；博主列表只在平台明确说过「还有更多」时算；评论不算。
         strict给了的话，滚的过程中平台一旦说了还有更多，must_finish就改成strict。
         """
         idle = 0
-        moved = None
+        if enough():
+            return
         for _ in range(MAX_SCROLLS):
-            if enough():
-                return
-            if idle >= IDLE_SCROLLS:
-                if must_finish:
-                    self._check_page()
-                    self._check_blocked_text()
-                    why = "页面滚不动" if moved is False else "滚了也没有新的结果回来"
-                    raise CollectError(f"平台说还有更多，但{why}，列表没有取全")
-                return
             self.throttle.wait()
             moves = [self.page.scroll(selector) for selector in selectors]
             moved = None if all(m is None for m in moves) else any(bool(m) for m in moves)
@@ -364,11 +360,18 @@ class XiaohongshuCollector:
             for r in got:  # 一批里的都收下再看到没到底
                 take(r["json"].get("data") or {})
             more = said_more(got)
-            if more is False:
+            if more is False or enough():
                 return
             if more is True and strict is not None:
                 must_finish = strict
             idle = 0 if got else idle + 1
+            if must_finish and not got:
+                self._check_blocked_text()  # 同页的验证提示，不能等到再滚几轮才看
+            if idle >= IDLE_SCROLLS:
+                if must_finish:
+                    why = "页面滚不动" if moved is False else "滚了也没有新的结果回来"
+                    raise CollectError(f"平台没有确认已经到底，且{why}，列表没有取全")
+                return
         if must_finish:
             raise CollectError(f"滚了{MAX_SCROLLS}次还没到底，列表没有取全")
 
@@ -418,15 +421,16 @@ class XiaohongshuCollector:
         点不到（界面改了、面板没出来）就照默认的图文视频混排往下翻、把图文滤掉。
         不去分辨哪一批结果是筛选前的、哪一批是筛选后的：都是这个词的搜索结果，全收下，
         图文和重复的在最后滤掉。筛选只是让后面每一页里视频多一些，没生效也不会出错。
-        平台说还有更多、却滚不出来时报错，不把半份结果当成全部（被限流时常常是这样）。
+        不到limit条、平台也没确认已经到底时，滚不出来就报错，不把半份结果当成全部。
         """
         self._need_login("按关键词搜索")
         self._go(f"{self.origin}/search_result?keyword={quote(topic)}&source=web_explore_feed")
         cards: list[dict[str, Any]] = []
         take = lambda d: cards.extend(d.get("items") or [])  # noqa: E731
+        enough = lambda: len(card_refs(cards)) >= limit  # noqa: E731
         more, told = self._search_first_screen(cards, take)
         clicked = False
-        if cards and more:  # 混排第一屏就到底了的话，筛不筛都一样
+        if cards and more and not enough():  # 首屏够了或到底了，都不用再点筛选
             clicked, got = self._only_videos()
             more, told = self._read_replies(got, take, more, told)
         if not cards and more and not told:
@@ -435,10 +439,9 @@ class XiaohongshuCollector:
             raise CollectError(
                 "搜索页没有读到结果，也没有收到平台「没有结果」的确认（可能还没加载出来，或被拦了）"
             )
-        if more:
+        if more and not enough():
             self._scroll_for(
-                "/search/notes", ("",), take,
-                lambda: len(card_refs(cards)) >= limit, must_finish=told, strict=True,
+                "/search/notes", ("",), take, enough, must_finish=True,
                 reply_wait=SCROLL_WAIT, skip_replaced=clicked,
             )
         self._check_page()  # 双保险：前面每一步拿到结果后都已查过，这里再看一眼
@@ -453,9 +456,9 @@ class XiaohongshuCollector:
         for _ in range(SEARCH_READY_POLLS):
             self._check_page()  # 验证页常常在打开后几秒才跳过去
             got = check_api(self.page.responses("/search/notes", wait=1.0), self.logged_in)
+            self._check_page()  # 等待途中也可能跳走，即使现有首屏卡片也不能接着点筛选
             if got:
                 self.throttle.mark()  # 首屏结果晚到：下一个动作从这时起隔开
-                self._check_page()  # 结果到了的同时也可能跳走了
                 return self._read_replies(got, take)
             if cards:
                 return True, False

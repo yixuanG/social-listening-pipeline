@@ -89,10 +89,15 @@ def normalize_comments(video_id: str, replies: list[dict[str, Any]]) -> list[Com
 def subtitle_text(info: dict[str, Any]) -> tuple[str, str] | None:
     """从yt-dlp输出里取字幕正文（SRT）。返回（语言代码，SRT正文）；没有字幕返回None。
 
-    弹幕也被yt-dlp放在subtitles里，要排除。人工字幕优先于AI字幕。
+    中文优先。同一优先级里先选人工字幕，再选 AI 字幕。弹幕不参与选择。
     """
+    def priority(lang: str) -> tuple[bool, bool, str]:
+        tag = lang.lower()
+        language = tag.removeprefix("ai-").split("-", 1)[0]
+        return language != "zh", tag.startswith("ai-"), tag
+
     subs = {k: v for k, v in (info.get("subtitles") or {}).items() if k != "danmaku"}
-    for lang in sorted(subs, key=lambda k: (k.startswith("ai-"), not k.startswith("zh"), k)):
+    for lang in sorted(subs, key=priority):
         for item in subs[lang] or []:
             if item.get("data"):
                 return lang, item["data"]

@@ -307,6 +307,15 @@ def test_blocked_api_replies_are_recognised(response, kind):
         check_api([{"status": 200, "json": {"code": 0}}, response])
 
 
+@pytest.mark.parametrize("blocked, kind", [
+    ({"status": 429, "json": None}, RiskControl),
+    ({"status": 200, "json": {"code": -100}}, LoginRequired),
+])
+def test_ordinary_failure_cannot_mask_a_later_blocking_signal(blocked, kind):
+    with pytest.raises(kind):
+        check_api([{"status": 500, "json": {}}, blocked])
+
+
 @pytest.mark.parametrize("response, word", [
     ({"status": 500, "json": {}}, "状态500"),
     ({"status": 0, "json": None}, "状态0"),  # 请求没发成
@@ -743,6 +752,17 @@ def test_collect_closes_the_browser_however_it_ends(cli_env, site, code, capsys)
     assert opened.closed == 1
 
 
+def test_partial_search_exits_with_an_error_without_fetching_any_notes(cli_env, capsys):
+    from social_listening_pipeline import cli
+
+    page, opened = cli_env
+    page.sites["/search_result"] = {"state": {"search": cards([VID])}}
+    assert cli.main(["collect", "xiaohongshu", "--topic", "贵州考公", "--limit", "2"]) == 1
+    out = capsys.readouterr()
+    assert "没有取全" in out.err and "找到" not in out.out
+    assert len(page.opened) == 2 and opened.closed == 1  # 只开首页和搜索页，没采半份列表
+
+
 def test_collect_reports_a_closed_window_without_a_traceback(cli_env, capsys):
     from social_listening_pipeline import browser, cli
 
@@ -802,6 +822,37 @@ def test_search_falls_back_to_mixed_results_without_the_filter(filter_state):
     assert len(c.refs_for_topic("贵州考公", 3)) == 3 and len(page.scrolls) == 1
 
 
+def test_search_does_not_open_filter_when_first_screen_already_has_enough():
+    c, page = make()
+    page.sites["/search_result"] = {
+        "api": [api("/v1/search/notes", {"items": search_cards(["a" * 24]), "has_more": True})],
+    }
+    assert len(c.refs_for_topic("贵州考公", 1)) == 1
+    assert page.actions == page.scrolls == []
+
+
+@pytest.mark.parametrize("from_state", [False, True])
+def test_search_with_cards_but_no_confirmed_end_does_not_return_a_short_list(from_state):
+    c, page = make()
+    cards = search_cards(["a" * 24])
+    page.sites["/search_result"] = ({"state": {"search": cards}} if from_state else {
+        "api": [api("/v1/search/notes", {"items": cards})],
+    })
+    with pytest.raises(CollectError, match="没有取全"):
+        c.refs_for_topic("贵州考公", 20)
+
+
+def test_search_reaching_the_requested_count_on_the_final_scroll_succeeds(monkeypatch):
+    monkeypatch.setattr("social_listening_pipeline.platforms.xiaohongshu.collector.MAX_SCROLLS", 1)
+    c, page = make()
+    page.sites["/search_result"] = {
+        "api": [api("/v1/search/notes", {"items": search_cards(["a" * 24]), "has_more": True})],
+        "on_scroll": [[api("/v1/search/notes", {"items": search_cards(["b" * 24]),
+                                                "has_more": True})]],
+    }
+    assert len(c.refs_for_topic("贵州考公", 2)) == 2
+
+
 @pytest.mark.parametrize("moves, word", [(False, "页面滚不动"), (True, "没有新的结果")])
 def test_search_that_cannot_go_on_although_more_was_promised_is_an_error(moves, word):
     """以前会悄悄返回首屏那几条（14:09「贵州考公」要100条只给了1条）。"""
@@ -829,6 +880,7 @@ def test_search_stuck_on_a_blocking_page_says_why(text, kind):
     }
     with pytest.raises(kind):
         c.refs_for_topic("贵州考公", 100)
+    assert len(page.scrolls) == 1  # 一次没有新数据，就检查同页提示，不继续滚动
 
 
 def test_search_page_with_nothing_at_all_is_not_an_empty_result():
@@ -846,6 +898,23 @@ def test_search_the_platform_says_is_empty_is_empty():
     page.sites["/search_result"] = {"api": [api("/v1/search/notes", {"items": [],
                                                                      "has_more": False})]}
     assert c.refs_for_topic("没人搜的词", 20) == [] and page.actions == []
+
+
+def test_verification_jump_with_cached_cards_stops_before_touching_the_filter():
+    c, page = make()
+    page.sites["/search_result"] = {"state": {"search": search_cards(["a" * 24])},
+                                    "filter": "no-panel"}
+    real = page.responses
+
+    def with_jump(part, settle=0.5, wait=0.0):
+        if part == "/search/notes":
+            page.now["url"] = "https://www.xiaohongshu.com/website-login/captcha?x=1"
+        return real(part, settle, wait)
+
+    page.responses = with_jump
+    with pytest.raises(RiskControl):
+        c.refs_for_topic("贵州考公", 2)
+    assert page.actions == page.scrolls == []
 
 
 def test_verification_page_that_appears_late_is_caught_while_waiting():
