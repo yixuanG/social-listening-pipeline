@@ -674,3 +674,61 @@ def test_open_workbench_focus_without_query(library):
                                                   "video_id": "BV1"})["structuredContent"]
     assert value["query"] == "" and value["search"] is None
     assert value["focus"]["video_id"] == "BV1"
+
+
+def test_find_in_video_skips_duplicate_caption_and_includes_creator(library, conn):
+    db.upsert_creator(conn, Creator("douyin", "du1", "贵州李老师"))
+    db.upsert_video(
+        conn,
+        Video(
+            "douyin", "d_dup", "https://d/d_dup", "贵州省考怎么选岗",
+            creator_id="du1", raw={"desc": "  贵州省考怎么选岗\n"},
+        ),
+    )
+    db.upsert_video(
+        conn,
+        Video("douyin", "d_norm", "https://d/d_norm", "ＡＩ申论", raw={"desc": "ai申论"}),
+    )
+    conn.commit()
+
+    found = call(library, "find_in_video",
+                 {"platform": "douyin", "video_id": "d_dup", "query": "贵州省考"})
+    assert found["creator"] == "贵州李老师"
+    assert found["counts"] == {"标题": 1}
+    assert [h["source"] for h in found["hits"]] == ["标题"]
+
+    searched = call(library, "search_videos", {"query": "贵州省考", "platform": "douyin"})
+    assert [h["source"] for h in searched["results"][0]["hits"]] == ["标题"]
+
+    norm = call(library, "find_in_video",
+                {"platform": "douyin", "video_id": "d_norm", "query": "ai"})
+    assert norm["creator"] == ""
+    assert norm["counts"] == {"标题": 1}
+    assert [h["source"] for h in norm["hits"]] == ["标题"]
+
+    # 标题和文案不同时两边都照常计入，并带上博主名
+    bili = call(library, "find_in_video",
+                {"platform": "bilibili", "video_id": "BV1", "query": "省考"})
+    assert bili["creator"] == "贵州公考"
+    assert bili["counts"] == {"标题": 1, "平台文案": 1}
+
+
+def test_open_workbench_fallback_command_matches_config(library, tmp_path, monkeypatch):
+    from social_listening_pipeline import config as config_mod
+
+    cfg = library.library.config_path
+    text = library.call_tool("open_workbench", {"query": "贵州省考"})["content"][0]["text"]
+    assert f"cpipe ui --config {cfg.resolve()}" in text
+
+    spaced_dir = tmp_path / "my demo"
+    spaced_dir.mkdir()
+    spaced_cfg = spaced_dir / "config.toml"
+    spaced_cfg.write_text(f'data_dir = "{tmp_path / "data"}"\n', encoding="utf-8")
+    spaced_text = Server(spaced_cfg).call_tool("open_workbench", {})["content"][0]["text"]
+    assert f"cpipe ui --config '{spaced_cfg.resolve()}'" in spaced_text
+
+    monkeypatch.delenv("SOCIAL_LISTENING_PIPELINE_CONFIG", raising=False)
+    monkeypatch.setattr(config_mod, "DEFAULT_CONFIG_PATH", cfg)
+    for srv in (Server(None), Server(cfg)):
+        default_text = srv.call_tool("open_workbench", {})["content"][0]["text"]
+        assert "cpipe ui，" in default_text and "--config" not in default_text

@@ -140,6 +140,71 @@ WorkBuddy这条路有两件事要在对比试验里验证：
 | 逐字稿纠错、摘要 | 采集稳定后再评估 |
 | 逐字稿检索分段 | 需要按段检索或定位到视频秒数时再评估，优先使用原字幕或转写时间轴 |
 
+## 抖音采集：现有方案与抖音CLI的取舍（正式版再定）
+
+**Demo阶段不改现有方案和代码，正式版再定。**
+
+**一句话结论**：正式版不要直接换成抖音官方CLI，因为最新官方版已经砍掉搜索和评论，也拉不了对标博主的作品；更稳妥的做法是把抖音采集做成可插拔后端——主采集按部署方式在现有方案、自托管接口服务或真浏览器方案里选，官方CLI只当可选的「快速取口播文稿」补充，等接口稳定后再接。
+
+### 现有方案怎么工作、痛点在哪
+
+现在抖音这一块不自己算签名，而是靠本机另外启动[TikTokDownloader](https://github.com/JoeanAmier/TikTokDownloader)的本地网页接口拿数据，本管线再直连下载最小画质的视频、抽音轨、用本机模型转逐字稿。单条视频和热评可用游客身份跑，拉博主全部作品和按关键词搜则要把小号登录信息填进它的配置文件（约7天失效）。因为不管抖音那边报什么错它都回空数据，管线还要盯着它的运行日志去认验证码和强制登录信号，一旦触发就整批停下。
+
+这套做法在Demo阶段够用，但到了正式版（扩大对标老师账号和题型关键词补采、还要做采集网页让老师自己点）有四个硬伤：一是作者声明不再主动维护签名算法，平台改版随时可能断；二是要手动开后台服务、在浏览器里抓登录信息再粘贴重启，非技术背景的老师自己弄不了；三是拉博主全量会一次性翻完所有页，耗时久且没有进度；四是它是GPL-3.0协议，只能作为外部程序隔开调用，没法收进我们的MIT仓库。
+
+### 2026年12月市面上最新的「抖音CLI」盘点
+
+| 候选 | 定位与原理 | 近期维护（2026年12月核实） | 能拿到的数据 | 登录与使用门槛 | 许可证与合规 |
+|---|---|---|---|---|---|
+| 现有方案（[TikTokDownloader](https://github.com/JoeanAmier/TikTokDownloader)） | 第三方Python工具，本地算网页签名，开本地接口给管线调 | 17.9k星，12-02有提交，但作者声明不再主动维护签名 | 标题文案、点赞/收藏/转发/评论数、作者、热评、视频流（无播放数、无官方文稿） | 单条可游客；主页/搜索需手动抓小号登录信息，约7天重填；老师难自助 | GPL-3.0（必须外部进程隔离）；走非官方网页接口 |
+| 抖音官方CLI（[douyin-open-cli](https://lf-aihub.douyinpic.com/obj/developer/douyin-open-cli/douyin-open-cli-installation-guide.md)） | 抖音开放平台12月初新发布的官方命令行工具，走官方开放接口 | 官方12-04刚上线，但当天数小时内从1.0.6连发到1.0.12并大幅收缩命令 | 最新1.0.12只剩：查自己作品、查自己收藏、按视频编号取官方口播文稿；**无搜索、无评论、无他人主页、无视频下载**（1.0.6曾有搜索/评论/详情，已被移除） | 手机抖音扫码授权，仅限个人号，官方公告称单次授权有效期1天；强制每24小时自动更新 | 闭源官方客户端，受[官方使用说明](https://lf3-cdn-tos.draftstatic.com/obj/ies-hotsoon-draft/microapp/86028a46-aa98-44d8-96eb-7b6add11cbe9.html)约束，平台可随时限频或下线接口 |
+| [Douyin_TikTok_Download_API](https://github.com/Evil0ctal/Douyin_TikTok_Download_API)（v5） | 自托管数据服务，纯Python签名+无头浏览器兜底+自动维护游客身份池，带接口、CLI和网页控制台 | 21.7k星，12-01有更新，维护活跃；刚有用户报博主列表偶发字段变动（[#847](https://github.com/Evil0ctal/Douyin_TikTok_Download_API/issues/847)） | 搜索、他人主页、视频详情、评论、无水印下载、内置离线转写全覆盖 | 需用Docker部署（含数据库和缓存）；部署好后老师点网页即可，不用自己抄登录信息 | Apache-2.0（与本仓库MIT兼容）；走非官方接口，高频仍有风控与条款风险 |
+| [OpenCLI](https://github.com/jackwener/OpenCLI)（抖音模块） | 开源通用CLI，通过浏览器插件复用本机已登录Chrome发请求/读页面 | 31.6k星，12-04有更新，社区活跃 | 单条详情含下载地址；他人主页最多20条、热评最多10条（未做全量翻页）；搜索只读首屏，缺评论数和转发数 | 本机装Chrome和插件、浏览器里正常登抖音即可，过验证码直观 | Apache-2.0；借真实浏览器操作，减少伪造签名风险，仍受平台反爬和条款约束 |
+| [douyin-downloader](https://github.com/jiji262/douyin-downloader) | Python批量下载CLI，另推独立桌面版Douzy | 12.8k星，12-02有更新，但11月起开源CLI详情接口受风控拦截（[#263](https://github.com/jiji262/douyin-downloader/issues/263)），作者重心转向桌面版 | 主页增量、无水印下载、本地转写；不主打评论，CLI稳定性下降 | 需登录信息；开源CLI体验落后于其独立桌面端 | MIT（CLI开源，桌面版独立分发） |
+| [f2](https://github.com/Johnserf-Seed/f2) | Python异步下载CLI和库 | 2.8k星，10-19有提交；正式发行版停在2024年底，新功能都在开发分支 | 主页全量、下载；搜索和评论仅在开发分支 | 需登录信息或自建访客池；命令行门槛偏高 | Apache-2.0 |
+
+其余社区同名工具（[CipherNoct/douyin-cli](https://github.com/CipherNoct/douyin-cli)偏油猴自动回复评论、[Youhai020616/douyin](https://github.com/Youhai020616/douyin)仅75星且靠浏览器自动化、[LIghtJUNction/douyin](https://github.com/LIghtJUNction/douyin)仅12星且用更严格的AGPL-3.0、[tamnd/douyin-cli](https://github.com/tamnd/douyin-cli)仅8星且主打热搜、[MediaCrawler](https://github.com/NanmiCoder/MediaCrawler)采用禁止商用的自定义许可），在维护体量、场景匹配度或协议上都不适合作为正式版主力。
+
+### 核心维度对比
+
+| 对比维度 | 现有方案（TikTokDownloader） | 官方抖音CLI（douyin-open-cli） | Douyin_TikTok_Download_API（v5） | OpenCLI（抖音模块） |
+|---|---|---|---|---|
+| 标题文案与互动数据 | 有（无播放数） | 1.0.12已移除单条详情接口，只剩自己作品 | 有（网页接口同样无播放数） | 单条有；搜索结果缺评论和转发数 |
+| 热门评论 | 有（支持翻页取前50条） | 1.0.12已移除评论命令 | 有 | 仅能取前10条 |
+| 逐字稿来源 | 下最小视频→抽音频→本机转写 | 直接返回官方口播文稿（社区实测约八成有稿，缺稿无法下载兜底） | 可下视频走本机转写，也自带离线转写 | 拿到下载地址后走本机转写 |
+| 按对标账号补采 | 支持（但一次拉全量，耗时长） | 不支持（只能查授权本人作品） | 支持 | 上限20条，不支持全量翻页 |
+| 按关键词搜索 | 支持（连翻多页易弹验证码） | 1.0.12已移除搜索命令 | 支持 | 仅首屏，字段不全 |
+| 稳定性与维护 | 签名不再主动维护，有失效隐患 | 刚上线即数小时内连删多组命令，且强制自动升级，接口不可控 | 维护活跃，有健康度监测和熔断，但仍随平台改版波动 | 更新极勤，但抖音只读采集能力还薄 |
+| 风控与账号风险 | 需小号，遇验证整批停 | 官方通道无伪造签名风险，但高频仍受平台限频和撤权约束 | 自带身份池降低单号风险，高频仍有IP和风控风险 | 真浏览器最接近真人，慢速相对安全 |
+| 平台合规与隐私 | 非官方抓取，需限个人/内部研究并严守限速 | 最合规的官方授权通道，但条款禁止绕过频控和批量营销，且仅限个人号 | 非官方接口，对外提供网页采集给他人使用时合规边界更敏感 | 复用登录态只读，仍受平台用户协议约束 |
+| 接入成本与可插拔性 | 已跑通，零改动 | 命令行输出JSON，好封装，但只能当局部插件 | 走HTTP接口，改动局限于抖音模块内部，易于插拔 | 命令行输出JSON，改造范围小，但要补翻页逻辑 |
+| 老师在网页里自己点采集 | 差（要启后台服务+手动抄登录信息） | 扫码本身最友好（社区已有网页扫码外壳[douyin-cli-ui](https://github.com/z00z50/douyin-cli-ui)），但核心采集功能缺位 | 较好（服务端部署好后老师免抄登录信息，但前期运维重） | 中等（老师本机开Chrome登录即可，遇到验证码可顺手滑过） |
+| 开源许可证兼容性 | GPL-3.0（不可内嵌，只能外部调用） | 闭源官方程序（只能外部调用，不可分发） | Apache-2.0（允许开源项目集成） | Apache-2.0（允许开源项目集成） |
+
+### 正式版的取舍建议
+
+1. **先把抖音采集内部拆成可插拔后端（推荐先定架构）**：现有管线的抖音模块已经和入库、转写、检索解耦，正式版再把「查列表、查详情、拉评论、拿媒体/文稿」抽象成后端接口，随时可换，不动下游。
+2. **主采集后端按正式版部署形态二选一**：
+   - **如果给老师做的是「跑在服务端」的采集网页**（多账号定期补采、不想让老师折腾本机环境）：优先评估切到[Douyin_TikTok_Download_API](https://github.com/Evil0ctal/Douyin_TikTok_Download_API)的v5服务。它把身份池和熔断封装好了，许可证友好，维护也比TikTokDownloader活跃；前提是要接受Docker多容器部署成本，并保留我们「单线程限速、遇风控即停」的规则。
+   - **如果采集网页仍然「跑在老师自己电脑上」**（轻量化、不装Docker）：先继续用现有TikTokDownloader，同时准备一条真浏览器兜底路线（类似我们小红书已跑通的本机浏览器调试方案，或参考[OpenCLI](https://github.com/jackwener/OpenCLI)的浏览器桥接思路），让老师扫码登一次浏览器就能用，弹验证码直接手动过，避开手动抄登录信息的门槛。
+3. **官方抖音CLI只做「混合加速」选项，不挑大梁**：只有当官方`douyin-open-cli`的取文稿命令（`video text`）实测能稳定读取他人公开视频时，才把它接成一个前置开关——下载视频前先问官方有没有现成文稿，有就直接入库省掉下载和转写，没有再走本地下载加语音转写。如果后续官方重新放开并稳定提供搜索和评论，再把它挂成新的后端。
+4. **不要选的路线**：不要把主采集换成官方CLI（核心能力缺位、接口一天内多次大改且强制升级）；也不要切去`douyin-downloader`命令行版（受风控冲击且重心转桌面端）、`MediaCrawler`（禁止商用）或刚起步的小型工具。
+
+### 做决定前还要验证的几件事
+
+- **实测官方`douyin-open-cli`的`video text`边界**：用个人小号扫码后，拿10条对标考公老师的公开视频编号实测：①能不能取他人公开视频的文稿（还是只限本人/收藏）；②文稿覆盖率和专业名词准确度对比本地Qwen3-ASR如何；③连续跑一周观察实际免重扫时长、限频阈值，以及官方后续版本是否继续删减命令。
+- **实测`Douyin_TikTok_Download_API` v5**：在本机Docker跑通对标博主全量、题型关键词搜索和热评，确认访客身份池不登录时能覆盖到哪一步、内存占用多大，以及`#847`这类字段变动是否影响入库。
+- **实测现有方案的博主全量补采**：给现有TikTokDownloader填上小号登录信息，跑通2～3位对标考公老师的主页全量，拿到真实耗时和触发风控的阈值，作为正式版选型的对照基线。
+- **明确正式版采集网页的运行位置与合规边界**：确认是跑在老师本机还是独立服务器；无论哪种形态，都要明确只采公开内容、由使用者自行授权账号、不绕过平台验证和频控。
+
+### 调研出处
+
+- 抖音开放平台官方公告：[《抖音CLI上线，快来用AI打开抖音新玩法》](https://developer.open-douyin.com/forum/synthesize/post/6b11b48ad8bbe09fad62690b)
+- 官方安装与自动升级说明：[douyin-open-cli-installation-guide.md](https://lf-aihub.douyinpic.com/obj/developer/douyin-open-cli/douyin-open-cli-installation-guide.md)（2026-12-04实测版本接口返回最新`1.0.12`，对照当日早些时候发布的`1.0.6`与`1.0.11`安装包命令列表确认命令收缩情况）
+- 官方条款：[《抖音CLI开放接口使用说明》](https://lf3-cdn-tos.draftstatic.com/obj/ies-hotsoon-draft/microapp/86028a46-aa98-44d8-96eb-7b6add11cbe9.html)（生效日期2026-12-02）
+- 社区官方CLI本地网页封装参考：[z00z50/douyin-cli-ui](https://github.com/z00z50/douyin-cli-ui)
+- 开源采集工具仓库：[JoeanAmier/TikTokDownloader](https://github.com/JoeanAmier/TikTokDownloader)、[Evil0ctal/Douyin_TikTok_Download_API](https://github.com/Evil0ctal/Douyin_TikTok_Download_API)、[jackwener/OpenCLI](https://github.com/jackwener/OpenCLI)、[jiji262/douyin-downloader](https://github.com/jiji262/douyin-downloader)、[Johnserf-Seed/f2](https://github.com/Johnserf-Seed/f2)、[CipherNoct/douyin-cli](https://github.com/CipherNoct/douyin-cli)、[Youhai020616/douyin](https://github.com/Youhai020616/douyin)、[LIghtJUNction/douyin](https://github.com/LIghtJUNction/douyin)、[tamnd/douyin-cli](https://github.com/tamnd/douyin-cli)、[NanmiCoder/MediaCrawler](https://github.com/NanmiCoder/MediaCrawler)
+
 ## 已知风险
 
 | 风险 | 现状 | 应对 |

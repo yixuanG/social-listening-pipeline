@@ -185,8 +185,10 @@ export async function callTool<T>(name: string, args: Record<string, unknown>): 
   return unwrap<T>(body as ToolResult);
 }
 
+export const isWebUrl = (url: string): boolean => /^https?:\/\//i.test(url);
+
 export async function openLink(url: string): Promise<void> {
-  if (!/^https?:\/\//i.test(url)) throw new Error("只能打开网页链接");
+  if (!isWebUrl(url)) throw new Error("只能打开网页链接");
   if (app) {
     const r = await app.openLink({ url });
     if ((r as { isError?: boolean }).isError) throw new Error(`WorkBuddy没有打开链接，请手动复制：${url}`);

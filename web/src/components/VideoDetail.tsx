@@ -1,6 +1,6 @@
 import { ArrowDown, ArrowLeft, ArrowUp, Copy, ExternalLink, MessageSquareShare } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { callTool, canSendToChat, copyText, openLink, sendToChat } from "../api";
+import { callTool, canSendToChat, copyText, isWebUrl, openLink, sendToChat } from "../api";
 import { citation, findRanges, formatCount, formatDuration, highlight } from "../text";
 import type { VideoDetail as Detail } from "../types";
 import { Button, SourceTag, TabButton, TabList } from "./ui";
@@ -164,11 +164,13 @@ export function VideoDetail({
           {video.views != null && <span>播放 {formatCount(video.views)}</span>}
         </div>
         <h1 className="mt-1 text-[18px] leading-7 font-semibold tracking-tight">{video.title || "（无标题）"}</h1>
-        <div className="mt-2 flex flex-wrap gap-2">
-          <Button variant="primary" onClick={open}>
-            <ExternalLink size={15} /> 打开原视频
-          </Button>
-        </div>
+        {isWebUrl(video.url) && (
+          <div className="mt-2 flex flex-wrap gap-2">
+            <Button variant="primary" onClick={open}>
+              <ExternalLink size={15} /> 打开原视频
+            </Button>
+          </div>
+        )}
         <div className="mt-3 overflow-x-auto">
           <TabList>
             {tabs
