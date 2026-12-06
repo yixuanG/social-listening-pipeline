@@ -64,6 +64,18 @@ def test_subtitle_prefers_human_and_ignores_danmaku():
     assert bilibili.subtitle_text({"subtitles": {"danmaku": [{"ext": "xml"}]}}) is None
 
 
+@pytest.mark.parametrize("other_langs", [("ai-ar", "ai-en"), ("en-US",)])
+def test_subtitle_prefers_chinese_ai_over_other_languages(other_langs):
+    tracks = {lang: [{"data": lang}] for lang in other_langs}
+    tracks["ai-zh"] = [{"data": "中文"}]
+    assert bilibili.subtitle_text({"subtitles": tracks}) == ("ai-zh", "中文")
+
+
+def test_subtitle_can_fall_back_to_available_other_language():
+    tracks = {"ai-zh": [{"ext": "srt"}], "en-US": [{"data": "English"}]}
+    assert bilibili.subtitle_text({"subtitles": tracks}) == ("en-US", "English")
+
+
 @pytest.mark.parametrize("stderr,kind", [
     ("ERROR: Request is blocked by server (412), please wait and try later.", RiskControl),
     ("ERROR: x: Unable to download JSON metadata: HTTP Error 412", RiskControl),
